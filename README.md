@@ -17,6 +17,9 @@ floating-point PCM data.
 
 The library processes caller-provided PCM data. It does not read or write audio
 files, access audio devices, or provide general-purpose sample-rate conversion.
+`TimeStretcher::flush()` emits the rounded duration implied by the input blocks
+and their effective speeds. Very short residuals under 24 frames use linear
+interpolation and therefore do not preserve pitch.
 
 ## Requirements
 

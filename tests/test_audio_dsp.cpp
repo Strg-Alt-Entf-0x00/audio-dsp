@@ -687,7 +687,7 @@ void testWsolaTimeStretcherPitchAndDuration() {
 
         const size_t outFrames = output.size() / kCh;
         const double expectedFrames = static_cast<double>(kInputFrames) / spd;
-        CHECK_NEAR(static_cast<double>(outFrames), expectedFrames, expectedFrames * 0.08);
+        CHECK(outFrames == static_cast<size_t>(std::llround(expectedFrames)));
 
         // Verify no NaN/Inf and stereo L/R balance preserved (R ~= 0.5 * L)
         double maxStereoDiff = 0.0;
@@ -698,6 +698,7 @@ void testWsolaTimeStretcherPitchAndDuration() {
             maxStereoDiff = std::max(maxStereoDiff, std::abs(static_cast<double>(r) - 0.5 * static_cast<double>(l)));
         }
         CHECK(maxStereoDiff < 1e-4);
+        CHECK(measureRms(output, (outFrames - 1024) * kCh, kCh) > 0.05);
 
         // Verify pitch is preserved at 440 Hz (not shifted to 440*spd!)
         SpectrumAnalyzer fft;
@@ -707,6 +708,60 @@ void testWsolaTimeStretcherPitchAndDuration() {
         fft.pushInterleaved(output.data() + midStart * kCh, midLen, kCh);
         const double peakHz = fft.dominantFrequencyHz();
         CHECK_NEAR(peakHz, kToneHz, 12.0);
+
+        SpectrumAnalyzer tailFft;
+        tailFft.setSampleRate(kSr);
+        tailFft.pushInterleaved(output.data() + (outFrames - 4096) * kCh, 4096, kCh);
+        CHECK_NEAR(tailFft.dominantFrequencyHz(), kToneHz, 20.0);
+    }
+
+    for (const size_t clipFrames : {12u, 24u, 128u, 480u, 960u, 2400u}) {
+        for (const double speed : {0.50, 0.75, 1.50, 2.00}) {
+            TimeStretcher ts;
+            ts.configure(kSr, kCh);
+            ts.setSpeed(speed);
+
+            std::vector<float> clip(clipFrames * kCh);
+            for (size_t frame = 0; frame < clipFrames; ++frame) {
+                const float sample = static_cast<float>(
+                    0.5 * std::sin(2.0 * std::numbers::pi * kToneHz * static_cast<double>(frame) / kSr));
+                clip[frame * kCh] = sample;
+                clip[frame * kCh + 1] = -sample;
+            }
+            ts.pushInterleaved(clip.data(), clipFrames);
+            ts.flush();
+
+            const size_t expectedFrames =
+                static_cast<size_t>(std::llround(static_cast<double>(clipFrames) / speed));
+            CHECK(ts.availableFrames() == expectedFrames);
+            std::vector<float> output(expectedFrames * kCh);
+            CHECK(ts.popInterleaved(output.data(), expectedFrames) == expectedFrames);
+            for (const float sample : output) {
+                CHECK(std::isfinite(sample));
+            }
+            if (clipFrames == 2400 && speed == 0.5) {
+                SpectrumAnalyzer analyzer;
+                analyzer.setSampleRate(kSr);
+                const size_t analysisStart = (expectedFrames - 4096) / 2;
+                analyzer.pushInterleaved(output.data() + analysisStart * kCh, 4096, kCh);
+                CHECK_NEAR(analyzer.dominantFrequencyHz(), kToneHz, 35.0);
+                for (size_t frame = 0; frame < expectedFrames; ++frame) {
+                    CHECK_NEAR(output[frame * kCh + 1], -output[frame * kCh], 1e-5);
+                }
+            }
+        }
+    }
+
+    {
+        TimeStretcher ts;
+        ts.configure(kSr, kCh);
+        std::vector<float> clip(4800 * kCh, 0.1f);
+        ts.setSpeed(0.5);
+        ts.pushInterleaved(clip.data(), 4800);
+        ts.setSpeed(1.5);
+        ts.pushInterleaved(clip.data(), 4800);
+        ts.flush();
+        CHECK(ts.availableFrames() == 12800);
     }
 }
 

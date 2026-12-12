@@ -1,6 +1,7 @@
 #include <audio_dsp/time_stretcher.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -40,13 +41,27 @@ void TimeStretcher::configure(int sampleRateHz, int channelCount) {
         ++win;
     }
 
-    windowFrames_ = win;
-    hopSynth_ = windowFrames_ / 2;
-    searchRadius_ = std::clamp<size_t>(
+    configuredWindowFrames_ = win;
+    configuredSearchRadius_ = std::clamp<size_t>(
         static_cast<size_t>(std::round(static_cast<double>(sampleRateHz_) * 0.012)),
         64,
-        hopSynth_ / 2
+        win / 4
     );
+    setWindowParameters(configuredWindowFrames_);
+
+    inputBuf_.reserve(windowFrames_ * 8 * static_cast<size_t>(channels_));
+    outputBuf_.reserve(windowFrames_ * 8 * static_cast<size_t>(channels_));
+
+    reset();
+}
+
+void TimeStretcher::setWindowParameters(size_t windowFrames) {
+    windowFrames_ = std::clamp<size_t>(windowFrames, 16, 8192);
+    if ((windowFrames_ & 1u) != 0u) {
+        ++windowFrames_;
+    }
+    hopSynth_ = windowFrames_ / 2;
+    searchRadius_ = std::min(configuredSearchRadius_, hopSynth_ / 2);
 
     hannWindow_.resize(windowFrames_);
     const double twoPiOverN = 2.0 * std::numbers::pi / static_cast<double>(windowFrames_);
@@ -56,11 +71,6 @@ void TimeStretcher::configure(int sampleRateHz, int channelCount) {
 
     overlapTail_.assign(hopSynth_ * static_cast<size_t>(channels_), 0.0f);
     naturalRefMono_.assign(hopSynth_, 0.0f);
-
-    inputBuf_.reserve(windowFrames_ * 8 * static_cast<size_t>(channels_));
-    outputBuf_.reserve(windowFrames_ * 8 * static_cast<size_t>(channels_));
-
-    reset();
 }
 
 void TimeStretcher::setSpeed(double speed) noexcept {
@@ -98,6 +108,8 @@ void TimeStretcher::reset() noexcept {
     primed_ = false;
     outputBuf_.clear();
     outputReadFrame_ = 0;
+    targetOutputFrames_ = 0.0;
+    poppedOutputFrames_ = 0;
     std::fill(overlapTail_.begin(), overlapTail_.end(), 0.0f);
     std::fill(naturalRefMono_.begin(), naturalRefMono_.end(), 0.0f);
 }
@@ -112,6 +124,8 @@ void TimeStretcher::pushInterleaved(const float* samples, size_t frameCount) {
     }
 
     const size_t ch = static_cast<size_t>(channels_);
+    const double effectiveSpeed = isBypassSpeed(speed_) ? 1.0 : speed_;
+    targetOutputFrames_ += static_cast<double>(frameCount) / effectiveSpeed;
     const size_t sampleCount = frameCount * ch;
 
     // Fast path: 1.0x speed passthrough with zero latency and exact sample preservation.
@@ -343,7 +357,11 @@ size_t TimeStretcher::availableFrames() const noexcept {
         return 0;
     }
     const size_t total = outputBuf_.size() / static_cast<size_t>(channels_);
-    return (total > outputReadFrame_) ? (total - outputReadFrame_) : 0;
+    const size_t buffered = (total > outputReadFrame_) ? (total - outputReadFrame_) : 0;
+    const size_t targetTotal = static_cast<size_t>(std::floor(targetOutputFrames_));
+    const size_t targetRemaining =
+        (targetTotal > poppedOutputFrames_) ? targetTotal - poppedOutputFrames_ : 0;
+    return std::min(buffered, targetRemaining);
 }
 
 size_t TimeStretcher::popInterleaved(float* outSamples, size_t maxFrames) noexcept {
@@ -364,6 +382,7 @@ size_t TimeStretcher::popInterleaved(float* outSamples, size_t maxFrames) noexce
         toCopy * ch * sizeof(float)
     );
     outputReadFrame_ += toCopy;
+    poppedOutputFrames_ += toCopy;
     compactOutputIfNeeded();
     return toCopy;
 }
@@ -374,30 +393,178 @@ void TimeStretcher::flush() {
         return;
     }
 
-    if (primed_) {
-        // Emit the final decaying overlap tail cleanly.
-        const size_t outStart = outputBuf_.size();
-        outputBuf_.resize(outStart + hopSynth_ * ch);
-        std::memcpy(outputBuf_.data() + outStart, overlapTail_.data(), hopSynth_ * ch * sizeof(float));
-        std::fill(overlapTail_.begin(), overlapTail_.end(), 0.0f);
-        primed_ = false;
-    } else {
-        // Very short clip (< windowFrames_ + hopSynth_): pass remaining input directly.
-        const size_t totalInFrames = (inputBuf_.size() / ch) - inputReadFrame_;
-        if (totalInFrames > 0) {
+    const size_t targetTotal = static_cast<size_t>(std::llround(targetOutputFrames_));
+    targetOutputFrames_ = static_cast<double>(targetTotal);
+    const size_t targetRemaining =
+        (targetTotal > poppedOutputFrames_) ? targetTotal - poppedOutputFrames_ : 0;
+
+    std::array<float, 8> finalInputFrame{};
+    bool hasFinalInputFrame = false;
+    size_t totalInFrames = inputBuf_.size() / ch;
+    size_t remainingInputFrames =
+        (totalInFrames > inputReadFrame_) ? totalInFrames - inputReadFrame_ : 0;
+    if (remainingInputFrames > 0) {
+        const size_t frameOffset = (totalInFrames - 1) * ch;
+        std::copy_n(inputBuf_.data() + frameOffset, ch, finalInputFrame.data());
+        hasFinalInputFrame = true;
+    }
+
+    bool usedShortClipFallback = false;
+    bool usedAdaptiveWindow = false;
+    if (isBypassSpeed(speed_)) {
+        if (remainingInputFrames > 0) {
             const size_t outStart = outputBuf_.size();
-            outputBuf_.resize(outStart + totalInFrames * ch);
+            outputBuf_.resize(outStart + remainingInputFrames * ch);
             std::memcpy(
                 outputBuf_.data() + outStart,
                 inputBuf_.data() + inputReadFrame_ * ch,
-                totalInFrames * ch * sizeof(float)
+                remainingInputFrames * ch * sizeof(float)
             );
+        }
+    } else {
+        if (!primed_ && remainingInputFrames > 0 &&
+            remainingInputFrames < windowFrames_ + hopSynth_) {
+            if (remainingInputFrames < 24) {
+                const size_t totalOutFrames = outputBuf_.size() / ch;
+                const size_t bufferedOutput =
+                    (totalOutFrames > outputReadFrame_) ? totalOutFrames - outputReadFrame_ : 0;
+                const size_t outputFrames =
+                    (targetRemaining > bufferedOutput) ? targetRemaining - bufferedOutput : 0;
+                if (outputFrames > 0) {
+                    const size_t outStart = outputBuf_.size();
+                    outputBuf_.resize(outStart + outputFrames * ch);
+                    for (size_t frame = 0; frame < outputFrames; ++frame) {
+                        const double sourcePosition = (outputFrames == 1)
+                            ? 0.0
+                            : static_cast<double>(frame) *
+                                  static_cast<double>(remainingInputFrames - 1) /
+                                  static_cast<double>(outputFrames - 1);
+                        const size_t sourceFrame = static_cast<size_t>(sourcePosition);
+                        const size_t nextFrame = std::min(sourceFrame + 1, remainingInputFrames - 1);
+                        const float fraction = static_cast<float>(sourcePosition - static_cast<double>(sourceFrame));
+                        const float* source0 =
+                            inputBuf_.data() + (inputReadFrame_ + sourceFrame) * ch;
+                        const float* source1 =
+                            inputBuf_.data() + (inputReadFrame_ + nextFrame) * ch;
+                        float* destination = outputBuf_.data() + outStart + frame * ch;
+                        for (size_t channel = 0; channel < ch; ++channel) {
+                            destination[channel] =
+                                source0[channel] + (source1[channel] - source0[channel]) * fraction;
+                        }
+                    }
+                }
+                usedShortClipFallback = true;
+            } else {
+                size_t adaptiveWindow = (remainingInputFrames * 2 / 3) & ~size_t{1};
+                adaptiveWindow = std::clamp<size_t>(
+                    adaptiveWindow, 16, configuredWindowFrames_);
+                setWindowParameters(adaptiveWindow);
+                usedAdaptiveWindow = true;
+            }
+        }
+
+        if (!usedShortClipFallback) {
+            synthesizeAvailable();
+            size_t attempts = 0;
+            const size_t maxAttempts = targetRemaining / std::max<size_t>(hopSynth_, 1) + 4;
+            while (primed_ && availableFrames() < targetRemaining && attempts < maxAttempts) {
+                const size_t paddingFrames = searchRadius_ + windowFrames_ + hopSynth_ +
+                    static_cast<size_t>(std::ceil(static_cast<double>(hopSynth_) * speed_)) + 1;
+                totalInFrames = inputBuf_.size() / ch;
+                const size_t tailFrames = std::min(windowFrames_, totalInFrames);
+                const size_t tailStart = totalInFrames - tailFrames;
+                const size_t oldSize = inputBuf_.size();
+                inputBuf_.resize(oldSize + paddingFrames * ch);
+
+                for (size_t frame = 0; frame < paddingFrames; ++frame) {
+                    float* destination = inputBuf_.data() + oldSize + frame * ch;
+                    if (tailFrames == 0) {
+                        std::fill_n(destination, ch, 0.0f);
+                        continue;
+                    }
+                    size_t sourceOffset = 0;
+                    if (tailFrames > 1) {
+                        const size_t period = 2 * tailFrames - 2;
+                        const size_t phase = frame % period;
+                        sourceOffset = (phase < tailFrames)
+                            ? tailFrames - 1 - phase
+                            : phase - (tailFrames - 1);
+                    }
+                    const size_t sourceFrame = tailStart + sourceOffset;
+                    std::copy_n(
+                        inputBuf_.data() + sourceFrame * ch,
+                        ch,
+                        destination
+                    );
+                }
+
+                const size_t oldOutputSize = outputBuf_.size();
+                synthesizeAvailable();
+                ++attempts;
+                if (outputBuf_.size() == oldOutputSize && !primed_) {
+                    break;
+                }
+            }
+
+            if (primed_) {
+                const size_t outStart = outputBuf_.size();
+                outputBuf_.resize(outStart + hopSynth_ * ch);
+                std::memcpy(
+                    outputBuf_.data() + outStart,
+                    overlapTail_.data(),
+                    hopSynth_ * ch * sizeof(float)
+                );
+            }
+        }
+    }
+
+    totalInFrames = inputBuf_.size() / ch;
+    remainingInputFrames =
+        (totalInFrames > inputReadFrame_) ? totalInFrames - inputReadFrame_ : 0;
+    if (remainingInputFrames > 0) {
+        const size_t frameOffset = (totalInFrames - 1) * ch;
+        std::copy_n(inputBuf_.data() + frameOffset, ch, finalInputFrame.data());
+        hasFinalInputFrame = true;
+    }
+
+    const size_t totalOutFrames = outputBuf_.size() / ch;
+    const size_t physicalAvailable =
+        (totalOutFrames > outputReadFrame_) ? totalOutFrames - outputReadFrame_ : 0;
+    if (physicalAvailable > targetRemaining) {
+        outputBuf_.resize((outputReadFrame_ + targetRemaining) * ch);
+    } else if (physicalAvailable < targetRemaining) {
+        const size_t missingFrames = targetRemaining - physicalAvailable;
+        const size_t outStart = outputBuf_.size();
+        outputBuf_.resize(outStart + missingFrames * ch);
+        std::array<float, 8> lastOutputFrame{};
+        bool hasLastOutputFrame = false;
+        if (physicalAvailable > 0) {
+            const size_t offset = (outputReadFrame_ + physicalAvailable - 1) * ch;
+            std::copy_n(outputBuf_.data() + offset, ch, lastOutputFrame.data());
+            hasLastOutputFrame = true;
+        } else if (hasFinalInputFrame) {
+            lastOutputFrame = finalInputFrame;
+            hasLastOutputFrame = true;
+        }
+        for (size_t frame = 0; frame < missingFrames; ++frame) {
+            const float fade = static_cast<float>(missingFrames - frame - 1) /
+                               static_cast<float>(missingFrames);
+            float* destination = outputBuf_.data() + outStart + frame * ch;
+            for (size_t channel = 0; channel < ch; ++channel) {
+                destination[channel] = hasLastOutputFrame ? lastOutputFrame[channel] * fade : 0.0f;
+            }
         }
     }
 
     inputBuf_.clear();
     inputReadFrame_ = 0;
     analysisCursor_ = 0.0;
+    primed_ = false;
+    std::fill(overlapTail_.begin(), overlapTail_.end(), 0.0f);
+    std::fill(naturalRefMono_.begin(), naturalRefMono_.end(), 0.0f);
+    if (usedAdaptiveWindow) {
+        setWindowParameters(configuredWindowFrames_);
+    }
 }
 
 } // namespace audio_dsp

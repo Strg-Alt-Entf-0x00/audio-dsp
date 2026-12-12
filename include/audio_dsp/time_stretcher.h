@@ -63,6 +63,8 @@ public:
 
     /**
      * Drains remaining overlap tail and residual buffered frames at end-of-stream.
+     * Short clips use a reduced WSOLA window; clips shorter than 24 frames use
+     * linear interpolation, which changes pitch.
      */
     void flush();
 
@@ -76,6 +78,7 @@ public:
 
 private:
     void synthesizeAvailable();
+    void setWindowParameters(size_t windowFrames);
     int64_t findBestLag(int64_t centerFrame, size_t totalInFrames) const noexcept;
     double computeNcc(int64_t candidateFrame) const noexcept;
     void compactInputIfNeeded();
@@ -88,6 +91,8 @@ private:
     size_t windowFrames_ = 2048; // ~46-64 ms, always even
     size_t hopSynth_ = 1024;     // windowFrames_ / 2 (exact 50% COLA overlap)
     size_t searchRadius_ = 512;  // ~11-12 ms phase search tolerance
+    size_t configuredWindowFrames_ = 2048;
+    size_t configuredSearchRadius_ = 512;
 
     std::vector<float> hannWindow_;     // length = windowFrames_
     std::vector<float> overlapTail_;    // length = hopSynth_ * channels_
@@ -100,6 +105,8 @@ private:
 
     std::vector<float> outputBuf_;      // interleaved float FIFO
     size_t outputReadFrame_ = 0;
+    double targetOutputFrames_ = 0.0;
+    size_t poppedOutputFrames_ = 0;
 };
 
 } // namespace audio_dsp
