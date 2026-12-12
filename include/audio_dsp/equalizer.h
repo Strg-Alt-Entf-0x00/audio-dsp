@@ -66,7 +66,7 @@ struct AutoEqProfile {
  * Real-time-safe Mastering Stereo Equalizer:
  *  - 10-band ISO graphic equalizer + up to 16 Parametric / AutoEq bands
  *  - 64-bit Cytomic Zero-Delay-Feedback State-Variable Filters (click-free modulation)
- *  - Optional 2x Polyphase IIR Halfband Oversampling (eliminates Nyquist cramping at 44.1/48 kHz)
+ *  - Optional elliptic 2x IIR oversampling (extends the usable high-frequency EQ response)
  *  - Optional Automatic Headroom Compensation (Auto-Gain)
  *  - Optional 8x Oversampled Lookahead True-Peak Limiter (-0.3 dBTP)
  *
@@ -185,7 +185,7 @@ private:
     std::array<BiquadFilter, kMaxParametricBands> peqRightFilters_{};
     size_t appliedPeqCount_ = 0;
     bool appliedPeqEnabled_ = false;
-    PolyphaseHalfband2x oversampler_{};
+    EllipticOversampler2x oversampler_{};
     TruePeakLimiter limiter_{};
 };
 

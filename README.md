@@ -110,6 +110,11 @@ or EQ settings change. This is frequency-response headroom compensation, not
 a guarantee that arbitrary full-scale input cannot clip; use the limiter when
 peak control is required.
 
+The optional 2x EQ oversampler has a passband through 0.45 times the input
+sample rate and a stopband beginning at 0.55 times that rate. Frequencies
+between those edges are in the transition band; the oversampler is not a
+general-purpose sample-rate converter.
+
 `TruePeakLimiter` uses an 8x, 49-tap windowed-sinc sidechain detector, a linked
 stereo gain envelope, and a 60 ms release. Its lookahead adds output latency:
 at 48 kHz it is 72 frames (1.5 ms); at low rates it is at least 25 frames so

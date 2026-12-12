@@ -18,7 +18,7 @@ double sinc(double x) noexcept {
 
 } // namespace
 
-void PolyphaseHalfband2x::reset() noexcept {
+void EllipticOversampler2x::reset() noexcept {
     upL_.reset();
     upR_.reset();
     downL_.reset();

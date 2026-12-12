@@ -8,18 +8,19 @@
 namespace audio_dsp {
 
 /**
- * Clean-room 64-bit Elliptic Polyphase IIR Halfband 2x Oversampler (stereo).
+ * 64-bit elliptic IIR 2x oversampler (stereo).
  *
- * Uses two parallel 4th-order allpass branches (8 allpass poles total) yielding
- * >100 dB stopband attenuation and <0.001 dB passband ripple up to 0.45 * Fs,
- * with ultra-low group delay (~5 samples) and zero heap allocations.
+ * The interpolation and decimation filters have a passband through 0.45 * Fs
+ * and a stopband from 0.55 * Fs, with less than 0.001 dB combined passband
+ * ripple and 100 dB design stopband attenuation. Processing uses fixed
+ * storage and performs no heap allocations.
  *
- * Running the Equalizer filter bank at 2x sample rate eliminates bilinear
- * Nyquist frequency cramping on 8 kHz / 16 kHz / high-shelf bands at 44.1/48 kHz.
+ * Running the Equalizer filter bank at 2x sample rate reduces Nyquist-frequency
+ * cramping on upper bands within the oversampler passband.
  */
-class PolyphaseHalfband2x {
+class EllipticOversampler2x {
 public:
-    PolyphaseHalfband2x() = default;
+    EllipticOversampler2x() = default;
 
     void reset() noexcept;
 
@@ -42,73 +43,61 @@ public:
     }
 
 private:
-    // Halfband elliptic allpass coefficients (transition band 0.05*Fs, >100 dB stopband)
-    static constexpr std::array<double, 4> kBranchA = {
-        0.04189399199765617,
-        0.16890348243995201,
-        0.39056077292116603,
-        0.74389574826847926
-    };
-    static constexpr std::array<double, 4> kBranchB = {
-        0.00918461183422449,
-        0.09700956108210474,
-        0.26401173866466706,
-        0.55310002840834636
-    };
+    // 12th-order elliptic low-pass SOS, designed for 0.45/0.55 * Fs edges.
+    static constexpr std::array<std::array<double, 5>, 6> kSections = {{
+        {0.00261390893331847, 0.00502924044622845, 0.00261390893331847,
+         -0.6069942010258265, 0.11459577827445172},
+        {1.0, 1.4560338628914467, 0.9999999999999998,
+         -0.5237691541813426, 0.24827190597488386},
+        {1.0, 0.9345866640181982, 1.0,
+         -0.40335540038417145, 0.44673439589346897},
+        {1.0, 0.5688105452621505, 0.9999999999999999,
+         -0.2937811397611862, 0.6405869726363338},
+        {1.0, 0.35981009700553707, 1.0,
+         -0.21925340791194645, 0.8012997275597519},
+        {1.0, 0.26747462186298626, 0.9999999999999999,
+         -0.18636715536046206, 0.9353378940384646}
+    }};
 
-    struct AllpassStage {
-        double x1 = 0.0;
-        double y1 = 0.0;
+    struct IirState {
+        std::array<double, 6> z1{};
+        std::array<double, 6> z2{};
 
-        inline double process(double x, double c) noexcept {
-            const double y = c * (x - y1) + x1;
-            x1 = x;
-            y1 = (y > -1e-24 && y < 1e-24) ? 0.0 : y;
-            return y;
+        inline double process(double input) noexcept {
+            for (size_t i = 0; i < kSections.size(); ++i) {
+                const auto& c = kSections[i];
+                const double output = c[0] * input + z1[i];
+                z1[i] = c[1] * input - c[3] * output + z2[i];
+                z2[i] = c[2] * input - c[4] * output;
+                input = output;
+            }
+            return input;
         }
-        void reset() noexcept { x1 = 0.0; y1 = 0.0; }
+
+        void reset() noexcept { z1.fill(0.0); z2.fill(0.0); }
     };
 
     struct ChannelUp {
-        std::array<AllpassStage, 4> a{};
-        std::array<AllpassStage, 4> b{};
+        IirState filter{};
 
         inline void upsample(double x, float& out0, float& out1) noexcept {
-            double ya = x;
-            double yb = x;
-            for (size_t i = 0; i < 4; ++i) {
-                ya = a[i].process(ya, kBranchA[i]);
-                yb = b[i].process(yb, kBranchB[i]);
-            }
-            // BranchB has +0.5 sample (1x rate) greater group delay than BranchA,
-            // so yb produces the earlier 2x sample (t = n) and ya produces (t = n + 0.5).
-            out0 = static_cast<float>(yb);
-            out1 = static_cast<float>(ya);
+            out0 = static_cast<float>(filter.process(2.0 * x));
+            out1 = static_cast<float>(filter.process(0.0));
         }
-        void reset() noexcept {
-            for (auto& s : a) s.reset();
-            for (auto& s : b) s.reset();
-        }
+
+        void reset() noexcept { filter.reset(); }
     };
 
     struct ChannelDown {
-        std::array<AllpassStage, 4> a{};
-        std::array<AllpassStage, 4> b{};
+        IirState filter{};
 
         inline double downsample(double x0, double x1) noexcept {
-            // x0 (t = n) gets shorter delay (BranchA), x1 (t = n + 0.5) gets +0.5 longer delay (BranchB)
-            double ya = x0;
-            double yb = x1;
-            for (size_t i = 0; i < 4; ++i) {
-                ya = a[i].process(ya, kBranchA[i]);
-                yb = b[i].process(yb, kBranchB[i]);
-            }
-            return 0.5 * (ya + yb);
+            const double output = filter.process(x0);
+            (void)filter.process(x1);
+            return output;
         }
-        void reset() noexcept {
-            for (auto& s : a) s.reset();
-            for (auto& s : b) s.reset();
-        }
+
+        void reset() noexcept { filter.reset(); }
     };
 
     ChannelUp upL_{};
@@ -116,6 +105,8 @@ private:
     ChannelDown downL_{};
     ChannelDown downR_{};
 };
+
+using PolyphaseHalfband2x = EllipticOversampler2x;
 
 /**
  * Real-time-safe Mastering Stereo True-Peak Lookahead Limiter (-0.3 dBTP).

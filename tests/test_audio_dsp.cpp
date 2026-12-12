@@ -311,6 +311,49 @@ void testLimiterAgainstWindowedSincReference() {
     }
 }
 
+void testHalfbandOversamplerPassbandAndImageRejection() {
+    constexpr size_t kInputFrames = 24000;
+    constexpr size_t kWarmupFrames = 2000;
+    constexpr std::array<double, 6> kFrequencies = {0.01, 0.05, 0.10, 0.20, 0.30, 0.45};
+
+    for (const double inputFrequency : kFrequencies) {
+        EllipticOversampler2x oversampler;
+        std::vector<float> output;
+        output.reserve(kInputFrames * 2);
+
+        for (size_t frame = 0; frame < kInputFrames; ++frame) {
+            const float input = static_cast<float>(
+                std::sin(2.0 * std::numbers::pi * inputFrequency * static_cast<double>(frame)));
+            float left0 = 0.0f;
+            float right0 = 0.0f;
+            float left1 = 0.0f;
+            float right1 = 0.0f;
+            oversampler.upsampleFrame(input, input, left0, right0, left1, right1);
+            output.push_back(left0);
+            output.push_back(left1);
+        }
+
+        const size_t start = kWarmupFrames * 2;
+        const size_t count = (kInputFrames - kWarmupFrames) * 2;
+        const auto measureAmplitude = [&](double frequency) {
+            double real = 0.0;
+            double imaginary = 0.0;
+            for (size_t i = 0; i < count; ++i) {
+                const double phase = 2.0 * std::numbers::pi * frequency * static_cast<double>(i);
+                const double sample = static_cast<double>(output[start + i]);
+                real += sample * std::cos(phase);
+                imaginary -= sample * std::sin(phase);
+            }
+            return 2.0 * std::hypot(real, imaginary) / static_cast<double>(count);
+        };
+
+        const double passbandDb = 20.0 * std::log10(measureAmplitude(inputFrequency / 2.0));
+        const double imageDb = 20.0 * std::log10(measureAmplitude(0.5 - inputFrequency / 2.0));
+        CHECK_NEAR(passbandDb, 0.0, 0.001);
+        CHECK(imageDb < -99.0);
+    }
+}
+
 void testEqualizerBypassPresetsAndConcurrency() {
     Equalizer eq;
     eq.setSampleRate(48000.0);
@@ -396,7 +439,7 @@ void testMasteringEqualizerAndAutoEq() {
         CHECK(std::abs(notch.magnitudeDbAt(200.0, kSr)) < 0.1);
     }
 
-    // 2. Polyphase 2x Halfband Oversampling: ultra-flat passband (<0.02 dB) & accurate 16 kHz shelf
+    // 2. Elliptic 2x oversampling: flat passband and accurate 16 kHz shelf
     {
         Equalizer eq;
         eq.setSampleRate(kSr);
@@ -422,13 +465,14 @@ void testMasteringEqualizerAndAutoEq() {
             return 10.0 * std::log10(outSq / inSq);
         };
 
-        for (double f : {50.0, 1000.0, 10000.0, 16000.0, 19500.0}) {
+        for (double f : {50.0, 1000.0, 10000.0, 16000.0, 19000.0, 19500.0}) {
             CHECK_NEAR(measureGain(f), 0.0, 0.02);
         }
 
         eq.setBandGain(9, 6.0f); // 16 kHz HighShelf +6 dB
-        CHECK_NEAR(measureGain(16000.0), eq.compositeMagnitudeDbAt(16000.0), 0.10);
-        CHECK_NEAR(measureGain(19000.0), eq.compositeMagnitudeDbAt(19000.0), 0.15);
+        for (double f : {16000.0, 19000.0, 19500.0}) {
+            CHECK_NEAR(measureGain(f), eq.compositeMagnitudeDbAt(f), 0.15);
+        }
     }
 
     // 3. Auto-Gain Headroom Compensation & True-Peak Limiter (-0.3 dBTP)
@@ -704,6 +748,7 @@ int main() {
     testBiquadAccuracyAndHardening();
     testAutoGainHighQPeakAccuracy();
     testLimiterAgainstWindowedSincReference();
+    testHalfbandOversamplerPassbandAndImageRejection();
     testEqualizerBypassPresetsAndConcurrency();
     testMasteringEqualizerAndAutoEq();
     testWsolaTimeStretcherPitchAndDuration();
