@@ -1,8 +1,7 @@
 # audio-dsp
 
-Portable C++20 audio DSP building blocks for playback, audio tools, and other
-native applications. The library has no Qt, codec, device, operating-system
-audio, or runtime third-party dependency.
+Portable C++20 audio signal-processing and analysis components for
+floating-point PCM data.
 
 ## Included modules
 
@@ -16,9 +15,8 @@ audio, or runtime third-party dependency.
   frequency estimation with stereo power averaging that avoids opposite-phase
   cancellation.
 
-This library processes caller-provided PCM buffers. File decoding, encoding,
-resampling, channel-layout conversion, playback pipelines, and visualizer
-rendering belong to separate layers.
+The library processes caller-provided PCM data. It does not read or write audio
+files, access audio devices, or provide general-purpose sample-rate conversion.
 
 ## Requirements
 
@@ -28,6 +26,7 @@ rendering belong to separate layers.
 
 The public library target is `AudioDSP::audio-dsp`. Public headers are under
 `<audio_dsp/...>` and the C++ namespace is `audio_dsp`.
+No third-party runtime libraries are required.
 
 ## Build, test, and run the example
 
@@ -77,7 +76,7 @@ filter.configure(audio_dsp::BiquadType::Peaking, 48000.0, 1000.0, 1.41, 3.0);
 const float output = filter.processSample(input);
 ```
 
-For stereo EQ, configure the processing sample rate before rendering and pass
+For stereo EQ, configure the processing sample rate before processing and pass
 interleaved float frames:
 
 ```cpp
@@ -92,9 +91,9 @@ eq.processInterleavedStereo(interleavedStereo, frameCount);
 allocate. Configure objects and update profiles from a control thread, not from
 inside a device callback. `TimeStretcher::pushInterleaved` may grow its internal
 buffers and is not a hard-real-time callback API. `SpectrumAnalyzer::computeBands`
-allocates its returned vector; call it from an analysis/UI thread. Concurrent
-`SpectrumAnalyzer::pushInterleaved` and analysis calls are supported; reset
-only when the producer is stopped.
+allocates its returned vector; call it from a non-real-time analysis thread.
+Concurrent `SpectrumAnalyzer::pushInterleaved` and analysis calls are
+supported; reset only when the producer is stopped.
 
 The streaming DSP objects are stateful and are designed for one processing
 thread per instance. Control-thread methods are documented by their individual
@@ -107,9 +106,9 @@ Equalizer Auto-Gain estimates the maximum combined filter response from 1 Hz
 to 0.49 times the effective sample rate using a logarithmic sweep with
 local-peak refinement. It includes the manual preamp, graphic EQ, enabled
 parametric bands, and profile preamp, and is recalculated when the sample rate
-or EQ settings change. This is frequency-response
-headroom compensation, not a guarantee that arbitrary full-scale input cannot
-clip; use the limiter when peak control is required.
+or EQ settings change. This is frequency-response headroom compensation, not
+a guarantee that arbitrary full-scale input cannot clip; use the limiter when
+peak control is required.
 
 `TruePeakLimiter` uses an 8x, 49-tap windowed-sinc sidechain detector, a linked
 stereo gain envelope, and a 60 ms release. Its lookahead adds output latency:
