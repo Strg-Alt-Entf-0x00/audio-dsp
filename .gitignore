@@ -88,6 +88,7 @@ Desktop.ini
 # ============================================================================
 # Universell
 # ============================================================================
+# Local-only project notes and support files; never commit these directories.
 **/.*
 **/.*/**/*
 
