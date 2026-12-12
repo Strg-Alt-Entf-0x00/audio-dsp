@@ -19,6 +19,8 @@ bool parseDoubleFlexible(const std::string& token, double& out) {
     iss.imbue(std::locale::classic());
     double v = 0.0;
     if (!(iss >> v) || !std::isfinite(v)) return false;
+    iss >> std::ws;
+    if (!iss.eof()) return false;
     out = v;
     return true;
 }

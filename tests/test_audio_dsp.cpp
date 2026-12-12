@@ -506,6 +506,9 @@ void testMasteringEqualizerAndAutoEq() {
         unchanged.name = "unchanged";
         CHECK(!Equalizer::parseAutoEqText("not an AutoEq profile", "Fallback", unchanged));
         CHECK(unchanged.name == "unchanged");
+        CHECK(!Equalizer::parseAutoEqText(
+            "Filter 1: ON PK Fc 100Hz Gain 1 dB Q 1", "Fallback", unchanged));
+        CHECK(unchanged.name == "unchanged");
 
         Equalizer eq;
         eq.setSampleRate(48000.0);
