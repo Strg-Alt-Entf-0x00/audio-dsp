@@ -82,7 +82,14 @@ void Equalizer::setSampleRate(double sampleRateHz) noexcept {
 }
 
 void Equalizer::setEnabled(bool enabled) noexcept {
-    enabled_.store(enabled, std::memory_order_release);
+    uint64_t state = enabledState_.load(std::memory_order_relaxed);
+    while (((state & 1u) != 0) != enabled) {
+        const uint64_t nextState = ((state & ~uint64_t{1}) + 2u) | (enabled ? 1u : 0u);
+        if (enabledState_.compare_exchange_weak(
+                state, nextState, std::memory_order_release, std::memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 void Equalizer::setBandGain(size_t bandIndex, float gainDb) noexcept {
@@ -403,7 +410,15 @@ void Equalizer::processInterleavedStereo(float* interleavedSamples, size_t frame
         return;
     }
 
-    if (!enabled_.load(std::memory_order_acquire)) {
+    const uint64_t enabledState = enabledState_.load(std::memory_order_acquire);
+    const uint64_t enabledGeneration = enabledState >> 1;
+    if (enabledGeneration != processedEnabledGeneration_) {
+        resetState();
+        processedEnabledGeneration_ = enabledGeneration;
+    }
+
+    const bool enabled = (enabledState & 1u) != 0;
+    if (!enabled) {
         for (size_t i = 0; i < frameCount * 2; ++i) {
             if (!std::isfinite(interleavedSamples[i])) {
                 interleavedSamples[i] = 0.0f;
@@ -470,7 +485,7 @@ void Equalizer::processInterleavedStereo(float* interleavedSamples, size_t frame
 }
 
 double Equalizer::compositeMagnitudeDbAt(double frequencyHz) const noexcept {
-    if (!enabled_.load(std::memory_order_acquire)) {
+    if (!isEnabled()) {
         return 0.0;
     }
     const double baseSr = sampleRateHz_.load(std::memory_order_acquire);

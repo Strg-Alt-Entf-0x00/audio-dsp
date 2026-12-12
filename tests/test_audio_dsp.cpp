@@ -354,6 +354,27 @@ void testHalfbandOversamplerPassbandAndImageRejection() {
     }
 }
 
+void testLimiterEnableTransitionDoesNotReplayBufferedAudio() {
+    constexpr size_t kFrameCount = 128;
+    TruePeakLimiter limiter;
+    limiter.setSampleRate(48000.0);
+
+    std::vector<float> initial(kFrameCount * 2, 0.5f);
+    limiter.processInterleavedStereo(initial.data(), kFrameCount);
+
+    limiter.setEnabled(false);
+    std::vector<float> bypass(16 * 2, 0.25f);
+    const std::vector<float> originalBypass = bypass;
+    limiter.processInterleavedStereo(bypass.data(), 16);
+    CHECK(bypass == originalBypass);
+
+    limiter.setEnabled(true);
+    std::vector<float> resumed(kFrameCount * 2, 0.2f);
+    limiter.processInterleavedStereo(resumed.data(), kFrameCount);
+    CHECK_NEAR(resumed[0], 0.0, 0.0);
+    CHECK_NEAR(resumed[1], 0.0, 0.0);
+}
+
 void testEqualizerBypassPresetsAndConcurrency() {
     Equalizer eq;
     eq.setSampleRate(48000.0);
@@ -367,6 +388,45 @@ void testEqualizerBypassPresetsAndConcurrency() {
     const std::vector<float> original = buf;
     eq.processInterleavedStereo(buf.data(), 512);
     CHECK(buf == original);
+
+    Equalizer transitionEq;
+    transitionEq.setSampleRate(48000.0);
+    transitionEq.setEnabled(true);
+    transitionEq.setTruePeakLimiter(true);
+    std::vector<float> initial(128 * 2, 0.5f);
+    transitionEq.processInterleavedStereo(initial.data(), 128);
+    transitionEq.setEnabled(false);
+    std::vector<float> bypass(16 * 2, 0.25f);
+    transitionEq.processInterleavedStereo(bypass.data(), 16);
+    CHECK_NEAR(bypass[0], 0.25, 0.0);
+    transitionEq.setEnabled(true);
+    std::vector<float> resumed(128 * 2, 0.2f);
+    transitionEq.processInterleavedStereo(resumed.data(), 128);
+    CHECK_NEAR(resumed[0], 0.0, 0.0);
+    CHECK_NEAR(resumed[1], 0.0, 0.0);
+
+    Equalizer filterTransitionEq;
+    filterTransitionEq.setSampleRate(48000.0);
+    filterTransitionEq.setOversampling2x(false);
+    filterTransitionEq.setTruePeakLimiter(false);
+    filterTransitionEq.setBandGain(5, 9.0f);
+    filterTransitionEq.setEnabled(true);
+    std::vector<float> filteredTone(512 * 2);
+    for (size_t frame = 0; frame < 512; ++frame) {
+        const float sample = static_cast<float>(
+            0.5 * std::sin(2.0 * std::numbers::pi * 1000.0 * static_cast<double>(frame) / 48000.0));
+        filteredTone[frame * 2] = sample;
+        filteredTone[frame * 2 + 1] = sample;
+    }
+    filterTransitionEq.processInterleavedStereo(filteredTone.data(), 512);
+    filterTransitionEq.setEnabled(false);
+    std::vector<float> silentBypass(16 * 2, 0.0f);
+    filterTransitionEq.processInterleavedStereo(silentBypass.data(), 16);
+    filterTransitionEq.setEnabled(true);
+    std::vector<float> resumedSilence(128 * 2, 0.0f);
+    filterTransitionEq.processInterleavedStereo(resumedSilence.data(), 128);
+    CHECK_NEAR(resumedSilence[0], 0.0, 0.0);
+    CHECK_NEAR(resumedSilence[1], 0.0, 0.0);
 
     // Verify built-in presets exist and apply cleanly (6 classic + 4 audiophile studio curves)
     const auto& presets = Equalizer::builtInPresets();
@@ -749,6 +809,7 @@ int main() {
     testAutoGainHighQPeakAccuracy();
     testLimiterAgainstWindowedSincReference();
     testHalfbandOversamplerPassbandAndImageRejection();
+    testLimiterEnableTransitionDoesNotReplayBufferedAudio();
     testEqualizerBypassPresetsAndConcurrency();
     testMasteringEqualizerAndAutoEq();
     testWsolaTimeStretcherPitchAndDuration();

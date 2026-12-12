@@ -128,8 +128,11 @@ public:
     TruePeakLimiter();
 
     void setSampleRate(double sampleRateHz) noexcept;
+    /** State is reset on the next processing call when the enabled state changes. */
     void setEnabled(bool enabled) noexcept;
-    [[nodiscard]] bool isEnabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool isEnabled() const noexcept {
+        return (enabledState_.load(std::memory_order_acquire) & 1u) != 0;
+    }
 
     void setCeilingDb(double ceilingDb) noexcept;
     [[nodiscard]] double ceilingDb() const noexcept { return ceilingDb_.load(std::memory_order_acquire); }
@@ -145,7 +148,8 @@ private:
     [[nodiscard]] double estimateTruePeak8x(
         const std::array<double, kTruePeakFilterTaps>& history) const noexcept;
 
-    std::atomic<bool> enabled_{true};
+    // Low bit stores enabled; upper bits count state transitions atomically.
+    std::atomic<uint64_t> enabledState_{1};
     std::atomic<double> ceilingDb_{-0.3};
     std::atomic<float> lastGainReductionDb_{0.0f};
 
@@ -166,6 +170,7 @@ private:
     size_t peakHead_ = 0;
     size_t peakCount_ = 0;
     uint64_t frameCounter_ = 0;
+    uint64_t processedEnabledGeneration_ = 0;
 };
 
 } // namespace audio_dsp

@@ -64,7 +64,14 @@ void TruePeakLimiter::setSampleRate(double sampleRateHz) noexcept {
 }
 
 void TruePeakLimiter::setEnabled(bool enabled) noexcept {
-    enabled_.store(enabled, std::memory_order_release);
+    uint64_t state = enabledState_.load(std::memory_order_relaxed);
+    while (((state & 1u) != 0) != enabled) {
+        const uint64_t nextState = ((state & ~uint64_t{1}) + 2u) | (enabled ? 1u : 0u);
+        if (enabledState_.compare_exchange_weak(
+                state, nextState, std::memory_order_release, std::memory_order_relaxed)) {
+            break;
+        }
+    }
     if (!enabled) {
         lastGainReductionDb_.store(0.0f, std::memory_order_relaxed);
     }
@@ -107,7 +114,13 @@ void TruePeakLimiter::processInterleavedStereo(float* interleavedSamples, size_t
     if (!interleavedSamples || frameCount == 0) {
         return;
     }
-    if (!enabled_.load(std::memory_order_acquire)) {
+    const uint64_t enabledState = enabledState_.load(std::memory_order_acquire);
+    const uint64_t enabledGeneration = enabledState >> 1;
+    if (enabledGeneration != processedEnabledGeneration_) {
+        reset();
+        processedEnabledGeneration_ = enabledGeneration;
+    }
+    if ((enabledState & 1u) == 0) {
         lastGainReductionDb_.store(0.0f, std::memory_order_relaxed);
         return;
     }

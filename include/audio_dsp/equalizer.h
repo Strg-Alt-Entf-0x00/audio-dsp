@@ -80,8 +80,11 @@ public:
     void setSampleRate(double sampleRateHz) noexcept;
     [[nodiscard]] double sampleRate() const noexcept { return sampleRateHz_.load(std::memory_order_acquire); }
 
+    /** Filter and limiter state is reset on the next processing call after a state change. */
     void setEnabled(bool enabled) noexcept;
-    [[nodiscard]] bool isEnabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool isEnabled() const noexcept {
+        return (enabledState_.load(std::memory_order_acquire) & 1u) != 0;
+    }
 
     void setBandGain(size_t bandIndex, float gainDb) noexcept;
     [[nodiscard]] float bandGain(size_t bandIndex) const noexcept;
@@ -145,7 +148,8 @@ private:
     void syncFiltersIfDirty() noexcept;
 
     std::atomic<double> sampleRateHz_{44100.0};
-    std::atomic<bool> enabled_{false};
+    // Low bit stores enabled; upper bits count state transitions atomically.
+    std::atomic<uint64_t> enabledState_{0};
     std::atomic<float> preampDb_{0.0f};
     std::atomic<bool> oversampling2x_{false};
     std::atomic<bool> autoGain_{false};
@@ -174,6 +178,7 @@ private:
 
     // Audio-thread-only state
     uint64_t appliedVersion_ = 0;
+    uint64_t processedEnabledGeneration_ = 0;
     double appliedSampleRate_ = 44100.0;
     bool appliedOversampling_ = false;
     double targetLinearGain_ = 1.0;
