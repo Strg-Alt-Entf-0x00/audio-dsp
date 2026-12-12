@@ -30,9 +30,10 @@ public:
 
     /**
      * Configures target filter coefficients.
-     * When `immediate == true` (or on first activation / sample-rate change),
-     * coefficients snap immediately; otherwise they slew smoothly over ~4 ms
-     * to prevent clicks during live UI dragging.
+     * When `immediate == true` (or on first activation), coefficients snap
+     * immediately; otherwise they slew smoothly over ~4 ms to prevent clicks
+     * during live UI dragging. Callers changing sample rate should request an
+     * immediate update.
      */
     void configure(
         BiquadType type,
