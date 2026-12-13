@@ -148,3 +148,5 @@ permission from the copyright holder. For commercial licensing inquiries,
 contact the project owner through the
 [project's GitHub profile](https://github.com/Strg-Alt-Entf-0x00). See
 [LICENSE](LICENSE) for the full terms.
+
+See [Third-Party Notices](THIRD_PARTY_NOTICES.md) for dependency scope.
