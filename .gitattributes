@@ -1,41 +1,14 @@
 # ============================================================================
-# Default Text Handling
+# Text File Line Endings
 # ============================================================================
+# Automatically detect text files and normalize line endings.
 * text=auto
 
-# ============================================================================
-# Windows Command Scripts
-# ============================================================================
+# Preserve Windows line endings for native Windows scripts.
 *.bat text eol=crlf
-*.cmd text eol=crlf
+*.ps1 text eol=crlf
 
-# ============================================================================
-# Source, Build, and Documentation Text
-# ============================================================================
-*.c text eol=lf
-*.cpp text eol=lf
-*.h text eol=lf
-*.cmake text eol=lf
-CMakeLists.txt text eol=lf
-*.md text eol=lf
+# Use LF for cross-platform scripts and CI configuration.
 *.sh text eol=lf
-
-# ============================================================================
-# Audio and Archive Files
-# ============================================================================
-*.mp3 binary
-*.wav binary
-*.flac binary
-*.oga binary
-*.ogg binary
-*.zip binary
-*.rar binary
-
-# ============================================================================
-# Compiled Binary Files
-# ============================================================================
-*.exe binary
-*.dll binary
-*.lib binary
-*.obj binary
-*.pdb binary
+*.yml text eol=lf
+*.yaml text eol=lf
