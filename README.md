@@ -144,4 +144,7 @@ target_link_libraries(your_app PRIVATE AudioDSP::audio-dsp)
 ## License
 
 PolyForm Noncommercial License 1.0.0. Commercial use requires separate
-permission from the copyright holder. See [LICENSE](LICENSE).
+permission from the copyright holder. For commercial licensing inquiries,
+contact the project owner through the
+[project's GitHub profile](https://github.com/Strg-Alt-Entf-0x00). See
+[LICENSE](LICENSE) for the full terms.
