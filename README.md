@@ -33,40 +33,40 @@ No third-party runtime libraries are required.
 
 ## Build, test, and run the example
 
+Use the PowerShell build script from the project root. It keeps generated build
+files and timestamped logs separate from the source files.
+
 ```powershell
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+.\build.ps1
+.\build.ps1 -Configuration Debug
 ```
 
 Tests and examples are enabled by default for a top-level build and disabled
-when included as a subdirectory. To choose explicitly:
+when included as a subdirectory.
+
+GCC and Clang builds can run the sanitizer profiles through the same script:
 
 ```powershell
-cmake -S . -B build `
-  -DAUDIO_DSP_BUILD_TESTS=ON `
-  -DAUDIO_DSP_BUILD_EXAMPLES=ON
-```
-
-GCC and Clang builds can enable AddressSanitizer and UndefinedBehaviorSanitizer:
-
-```powershell
-cmake -S . -B build-asan `
-  -DCMAKE_BUILD_TYPE=Debug `
-  -DAUDIO_DSP_ENABLE_SANITIZERS=ON
-cmake --build build-asan --parallel
-ctest --test-dir build-asan --output-on-failure
+.\build.ps1 -Configuration ASAN -Generator Ninja
 ```
 
 The concurrency stress tests can separately run under ThreadSanitizer on GCC or
 Clang:
 
 ```powershell
-cmake -S . -B build-tsan `
-  -DCMAKE_BUILD_TYPE=Debug `
-  -DAUDIO_DSP_ENABLE_THREAD_SANITIZER=ON
-cmake --build build-tsan --parallel
-ctest --test-dir build-tsan --output-on-failure
+.\build.ps1 -Configuration TSAN -Generator Ninja
+```
+
+The selected generator and a compatible GCC or Clang installation must be
+available on `PATH` for these profiles.
+
+## Install and verify the CMake package
+
+Build and test the Release library, install its CMake package locally, and run
+an independent consumer smoke test:
+
+```powershell
+.\build.ps1 -PackageTest
 ```
 
 ## Basic use
