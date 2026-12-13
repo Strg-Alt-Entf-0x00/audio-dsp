@@ -7,6 +7,12 @@
 - Standardize the PowerShell build workflow and CMake package-consumer
   validation.
 
+### Fixed
+
+- WSOLA flush now returns the rounded duration implied by input frames and
+  effective speeds, including short clips and blocks whose speed changes
+  between pushes.
+
 ## 0.1.0
 
 - Establish the standalone C++20 library and `AudioDSP::audio-dsp` CMake target.
