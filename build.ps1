@@ -44,6 +44,57 @@ function Write-BuildLog {
     [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $script:Utf8NoBom)
 }
 
+function Get-NormalizedCMakePath {
+    param([string]$Path)
+
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
+}
+
+function Repair-StaleCMakeBuildDirectory {
+    param(
+        [string[]]$Arguments,
+        [string]$Stage
+    )
+
+    $buildDirectoryArgument = $null
+    $sourceDirectoryArgument = $PSScriptRoot
+    for ($index = 0; $index -lt ($Arguments.Count - 1); $index++) {
+        if ($Arguments[$index] -ieq '-B') {
+            $buildDirectoryArgument = $Arguments[$index + 1]
+        }
+        elseif ($Arguments[$index] -ieq '-S') {
+            $sourceDirectoryArgument = $Arguments[$index + 1]
+        }
+    }
+    if (-not $buildDirectoryArgument) {
+        return
+    }
+
+    $buildDirectoryPath = Get-NormalizedCMakePath $buildDirectoryArgument
+    $sourceDirectoryPath = Get-NormalizedCMakePath $sourceDirectoryArgument
+    $projectRootPath = Get-NormalizedCMakePath $PSScriptRoot
+    $projectPrefix = $projectRootPath + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $buildDirectoryPath.StartsWith($projectPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to repair CMake cache outside the project: $buildDirectoryPath"
+    }
+
+    $cachePath = Join-Path $buildDirectoryPath 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
+        return
+    }
+
+    $cacheLines = Get-Content -LiteralPath $cachePath -ErrorAction Stop
+    $sourceEntry = $cacheLines | Where-Object { $_ -match '^CMAKE_HOME_DIRECTORY:INTERNAL=' } | Select-Object -First 1
+    $buildEntry = $cacheLines | Where-Object { $_ -match '^CMAKE_CACHEFILE_DIR:INTERNAL=' } | Select-Object -First 1
+    $cachedSource = if ($sourceEntry) { $sourceEntry -replace '^CMAKE_HOME_DIRECTORY:INTERNAL=', '' } else { '' }
+    $cachedBuild = if ($buildEntry) { $buildEntry -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=', '' } else { '' }
+    $sourceMismatch = $cachedSource -and ((Get-NormalizedCMakePath $cachedSource) -ne $sourceDirectoryPath)
+    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -ne $buildDirectoryPath)
+
+    if ($sourceMismatch -or $buildMismatch) {
+        Write-BuildLog -Message "Stale CMake cache detected (source='$cachedSource', build='$cachedBuild'); recreating generated build directory '$buildDirectoryPath'." -Level 'WARN ' -Stage $Stage
+        Remove-Item -LiteralPath $buildDirectoryPath -Recurse -Force -ErrorAction Stop
+    }
 }
 
 function Invoke-LoggedCommand {
@@ -59,6 +110,10 @@ function Invoke-LoggedCommand {
             elseif ($Arguments -contains '--install') { 'install' }
             elseif ($Arguments -contains '--build') { 'compile' }
             else { 'cmake' }
+    }
+    $script:BuildStage = $Stage
+    if ([System.IO.Path]::GetFileNameWithoutExtension($FilePath) -ieq 'cmake' -and $Arguments -contains '-B') {
+        Repair-StaleCMakeBuildDirectory -Arguments $Arguments -Stage $Stage
     }
     Write-BuildLog -Message ('> {0} {1}' -f $FilePath, ($Arguments -join ' ')) -Stage $Stage
     $previousErrorActionPreference = $ErrorActionPreference

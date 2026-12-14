@@ -41,6 +41,10 @@ files and timestamped logs separate from the source files.
 .\build.ps1 -Configuration Debug
 ```
 
+The build script checks CMake's cached source and build paths before
+configuration. If the project was moved, it removes only the stale generated
+build directory so CMake can configure it at the new location.
+
 Tests and examples are enabled by default for a top-level build and disabled
 when included as a subdirectory.
 
