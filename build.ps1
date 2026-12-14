@@ -17,11 +17,11 @@ $buildFolderName = $Configuration.ToLowerInvariant()
 $buildDirectory = Join-Path $projectRoot (Join-Path '.builds' $buildFolderName)
 $logDirectory = Join-Path $projectRoot '.logs'
 $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-$logName = '{0}_build_CPU.log' -f $timestamp
+$logName = '{0}_build.log' -f $timestamp
 $script:LogPath = Join-Path $logDirectory $logName
 $collisionNumber = 1
 while (Test-Path -LiteralPath $script:LogPath) {
-    $logName = '{0}_build_CPU_{1:D2}.log' -f $timestamp, $collisionNumber
+    $logName = '{0}_build_{1:D2}.log' -f $timestamp, $collisionNumber
     $script:LogPath = Join-Path $logDirectory $logName
     $collisionNumber++
 }
@@ -29,29 +29,51 @@ $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
-[System.IO.File]::WriteAllText($script:LogPath, "audio-dsp build: $Configuration`r`n", $script:Utf8NoBom)
+[System.IO.File]::WriteAllText($script:LogPath, '', $script:Utf8NoBom)
 
 function Write-BuildLog {
-    param([string]$Message)
-
+    param(
+        [string]$Message,
+        [string]$Level = 'INFO ',
+        [string]$Stage = $script:BuildStage
+    )
+    $now = [DateTimeOffset]::Now
+    $line = '[' + $now.ToString('yyyy-MM-dd') + '] [' +
+        $now.ToString('HH:mm:ss.fffzzz') + "] [$Level] [$Stage] $Message"
     Write-Host $Message
-    [System.IO.File]::AppendAllText($script:LogPath, $Message + [Environment]::NewLine, $script:Utf8NoBom)
+    [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $script:Utf8NoBom)
+}
+
 }
 
 function Invoke-LoggedCommand {
     param(
         [string]$FilePath,
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [string]$Stage
     )
 
-    Write-BuildLog ('> {0} {1}' -f $FilePath, ($Arguments -join ' '))
+    if (-not $Stage) {
+        $Stage = if ($FilePath -match 'ctest') { 'test' }
+            elseif ($FilePath -match 'cpack') { 'package' }
+            elseif ($Arguments -contains '--install') { 'install' }
+            elseif ($Arguments -contains '--build') { 'compile' }
+            else { 'cmake' }
+    }
+    Write-BuildLog -Message ('> {0} {1}' -f $FilePath, ($Arguments -join ' ')) -Stage $Stage
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         & $FilePath @Arguments 2>&1 | ForEach-Object {
             $line = [string]$_
-            Write-Host $line
-            [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $script:Utf8NoBom)
+            $level = 'INFO '
+            if ($line -match '(?i)(CMake Error|fatal error|errors while running CTest|error [A-Z]+\d+)') {
+                $level = 'ERROR'
+            }
+            elseif ($line -match '(?i)(CMake Warning|warning [A-Z]+\d+)') {
+                $level = 'WARN '
+            }
+            Write-BuildLog -Message $line -Level $level -Stage $Stage
         }
         $exitCode = $LASTEXITCODE
     }
@@ -62,10 +84,12 @@ function Invoke-LoggedCommand {
     if ($exitCode -ne 0) {
         throw "$FilePath exited with code $exitCode."
     }
+    Write-BuildLog -Message "Command completed successfully [exit=0]" -Level 'SUCCESS' -Stage $Stage
 }
 
 try {
-    Write-BuildLog "Log: $script:LogPath"
+    $script:BuildStage = 'build'
+    Write-BuildLog -Message "audio-dsp build started; configuration=$Configuration; log=$script:LogPath" -Level 'START' -Stage 'build'
 
     $cmakeConfiguration = $Configuration
     $enableSanitizers = 'OFF'
@@ -149,10 +173,11 @@ try {
         )
     }
 
-    Write-BuildLog 'Build and tests completed successfully.'
+    Write-BuildLog -Message 'Build and tests completed successfully.' -Level 'SUCCESS' -Stage 'build'
     exit 0
 }
 catch {
-    Write-BuildLog "ERROR: $_"
+    Write-BuildLog -Message $_.Exception.Message -Level 'ERROR' -Stage $script:BuildStage
+    Write-BuildLog -Message 'Build finished with failure [exit=1]' -Level 'FAILED' -Stage 'build'
     exit 1
 }
