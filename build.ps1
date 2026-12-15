@@ -13,7 +13,7 @@ if ($PackageTest -and $Configuration -ne 'Release') {
 }
 
 $projectRoot = $PSScriptRoot
-$buildFolderName = $Configuration.ToLowerInvariant()
+$buildFolderName = $Configuration
 $buildDirectory = Join-Path $projectRoot (Join-Path '.builds' $buildFolderName)
 $logDirectory = Join-Path $projectRoot '.logs'
 $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
