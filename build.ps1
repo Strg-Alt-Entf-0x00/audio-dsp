@@ -193,9 +193,11 @@ try {
     )
 
     if ($PackageTest) {
-        $installDirectory = Join-Path $projectRoot '.dist\install'
+        $installDirectory = Join-Path (Join-Path $projectRoot '.dist') $Configuration
         $consumerSourceDirectory = Join-Path $projectRoot 'tests\package_consumer'
-        $consumerBuildDirectory = Join-Path $projectRoot '.builds\package-consumer'
+        $consumerBuildDirectory = Join-Path (
+            Join-Path (Join-Path $projectRoot '.builds') 'package-consumer'
+        ) $Configuration
 
         Invoke-LoggedCommand -FilePath 'cmake' -Arguments @(
             '--install', $buildDirectory,
