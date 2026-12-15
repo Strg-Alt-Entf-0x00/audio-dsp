@@ -89,7 +89,7 @@ function Repair-StaleCMakeBuildDirectory {
     $cachedSource = if ($sourceEntry) { $sourceEntry -replace '^CMAKE_HOME_DIRECTORY:INTERNAL=', '' } else { '' }
     $cachedBuild = if ($buildEntry) { $buildEntry -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=', '' } else { '' }
     $sourceMismatch = $cachedSource -and ((Get-NormalizedCMakePath $cachedSource) -ne $sourceDirectoryPath)
-    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -ne $buildDirectoryPath)
+    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -cne $buildDirectoryPath)
 
     if ($sourceMismatch -or $buildMismatch) {
         Write-BuildLog -Message "Stale CMake cache detected (source='$cachedSource', build='$cachedBuild'); recreating generated build directory '$buildDirectoryPath'." -Level 'WARN ' -Stage $Stage
