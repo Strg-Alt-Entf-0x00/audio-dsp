@@ -272,7 +272,7 @@ void FftEngine<T>::inverseReal(
     }
 }
 
-template class FftEngine<float>;
-template class FftEngine<double>;
+template class AUDIO_DSP_API FftEngine<float>;
+template class AUDIO_DSP_API FftEngine<double>;
 
 } // namespace audio_dsp

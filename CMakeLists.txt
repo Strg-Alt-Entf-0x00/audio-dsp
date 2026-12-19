@@ -113,6 +113,10 @@ set_target_properties(audio-dsp PROPERTIES
 
 if(MSVC)
     target_compile_options(audio-dsp PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8)
+    if(AUDIO_DSP_BUILD_SHARED)
+        # Exported C++ classes own STL-backed members; suppress MSVC's DLL-interface warning.
+        target_compile_options(audio-dsp PUBLIC /wd4251)
+    endif()
     # Enable /arch:AVX2 ONLY for the runtime-dispatched AVX2 translation unit on x86/x64 MSVC targets.
     set(_adsp_msvc_arch "${CMAKE_GENERATOR_PLATFORM}")
     if(NOT _adsp_msvc_arch)

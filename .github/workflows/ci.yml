@@ -18,6 +18,35 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -PackageTest
 
+  windows-x64-shared:
+    name: Windows x64 Shared Library (Build, Test & Consumer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure shared library
+        shell: pwsh
+        run: cmake -S . -B .builds/ci-shared -DAUDIO_DSP_BUILD_SHARED=ON -DAUDIO_DSP_BUILD_TESTS=ON
+      - name: Build shared library
+        shell: pwsh
+        run: cmake --build .builds/ci-shared --config Release --parallel
+      - name: Test shared library
+        shell: pwsh
+        run: ctest --test-dir .builds/ci-shared -C Release --output-on-failure
+      - name: Install shared library
+        shell: pwsh
+        run: cmake --install .builds/ci-shared --config Release --prefix "$env:GITHUB_WORKSPACE\.dist\shared"
+      - name: Configure installed-package consumer
+        shell: pwsh
+        run: cmake -S tests/package-consumer -B .builds/ci-shared-consumer -DCMAKE_PREFIX_PATH="$env:GITHUB_WORKSPACE\.dist\shared"
+      - name: Build installed-package consumer
+        shell: pwsh
+        run: cmake --build .builds/ci-shared-consumer --config Release --parallel
+      - name: Test installed-package consumer
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dist\shared\bin;$env:PATH"
+          ctest --test-dir .builds/ci-shared-consumer -C Release --output-on-failure
+
   windows-x86:
     name: Windows x86 (Win32)
     runs-on: windows-latest

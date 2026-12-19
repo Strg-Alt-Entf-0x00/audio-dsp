@@ -109,8 +109,13 @@ private:
     std::vector<T> r2cSin_;
 };
 
+#if defined(AUDIO_DSP_SHARED) && !defined(AUDIO_DSP_BUILDING)
 extern template class AUDIO_DSP_API FftEngine<float>;
 extern template class AUDIO_DSP_API FftEngine<double>;
+#else
+extern template class FftEngine<float>;
+extern template class FftEngine<double>;
+#endif
 
 using FftFloat = FftEngine<float>;
 using FftDouble = FftEngine<double>;
