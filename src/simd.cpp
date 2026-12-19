@@ -264,6 +264,52 @@ void complexMulAccumulateSse2(
         accIm[i] += aRe[i] * bIm[i] + aIm[i] * bRe[i];
     }
 }
+
+void fftButterflyStageSse2(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    const size_t len = half << 1u;
+    const __m128 vSign = _mm_set1_ps(sign);
+    for (size_t i = 0; i < n; i += len) {
+        float* uRe = re + i;
+        float* uIm = im + i;
+        float* vRe = uRe + half;
+        float* vIm = uIm + half;
+        size_t j = 0;
+        for (; j + 4 <= half; j += 4) {
+            const __m128 wr = _mm_loadu_ps(stageTwRe + j);
+            const __m128 wi = _mm_mul_ps(_mm_loadu_ps(stageTwIm + j), vSign);
+            const __m128 vr = _mm_loadu_ps(vRe + j);
+            const __m128 vi = _mm_loadu_ps(vIm + j);
+            const __m128 ur = _mm_loadu_ps(uRe + j);
+            const __m128 ui = _mm_loadu_ps(uIm + j);
+
+            const __m128 tr = _mm_sub_ps(_mm_mul_ps(vr, wr), _mm_mul_ps(vi, wi));
+            const __m128 ti = _mm_add_ps(_mm_mul_ps(vr, wi), _mm_mul_ps(vi, wr));
+
+            _mm_storeu_ps(uRe + j, _mm_add_ps(ur, tr));
+            _mm_storeu_ps(uIm + j, _mm_add_ps(ui, ti));
+            _mm_storeu_ps(vRe + j, _mm_sub_ps(ur, tr));
+            _mm_storeu_ps(vIm + j, _mm_sub_ps(ui, ti));
+        }
+        for (; j < half; ++j) {
+            const float wr = stageTwRe[j];
+            const float wi = stageTwIm[j] * sign;
+            const float vr = vRe[j];
+            const float vi = vIm[j];
+            const float tr = vr * wr - vi * wi;
+            const float ti = vr * wi + vi * wr;
+            const float ur = uRe[j];
+            const float ui = uIm[j];
+            uRe[j] = ur + tr;
+            uIm[j] = ui + ti;
+            vRe[j] = ur - tr;
+            vIm[j] = ui - ti;
+        }
+    }
+}
 #endif
 
 #if defined(AUDIO_DSP_HAS_NEON_INTRINSICS)
@@ -385,6 +431,52 @@ void complexMulAccumulateNeon(
         accIm[i] += aRe[i] * bIm[i] + aIm[i] * bRe[i];
     }
 }
+
+void fftButterflyStageNeon(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    const size_t len = half << 1u;
+    const float32x4_t vSign = vdupq_n_f32(sign);
+    for (size_t i = 0; i < n; i += len) {
+        float* uRe = re + i;
+        float* uIm = im + i;
+        float* vRe = uRe + half;
+        float* vIm = uIm + half;
+        size_t j = 0;
+        for (; j + 4 <= half; j += 4) {
+            const float32x4_t wr = vld1q_f32(stageTwRe + j);
+            const float32x4_t wi = vmulq_f32(vld1q_f32(stageTwIm + j), vSign);
+            const float32x4_t vr = vld1q_f32(vRe + j);
+            const float32x4_t vi = vld1q_f32(vIm + j);
+            const float32x4_t ur = vld1q_f32(uRe + j);
+            const float32x4_t ui = vld1q_f32(uIm + j);
+
+            const float32x4_t tr = vfmsq_f32(vmulq_f32(vr, wr), vi, wi);
+            const float32x4_t ti = vfmaq_f32(vmulq_f32(vr, wi), vi, wr);
+
+            vst1q_f32(uRe + j, vaddq_f32(ur, tr));
+            vst1q_f32(uIm + j, vaddq_f32(ui, ti));
+            vst1q_f32(vRe + j, vsubq_f32(ur, tr));
+            vst1q_f32(vIm + j, vsubq_f32(ui, ti));
+        }
+        for (; j < half; ++j) {
+            const float wr = stageTwRe[j];
+            const float wi = stageTwIm[j] * sign;
+            const float vr = vRe[j];
+            const float vi = vIm[j];
+            const float tr = vr * wr - vi * wi;
+            const float ti = vr * wi + vi * wr;
+            const float ur = uRe[j];
+            const float ui = uIm[j];
+            uRe[j] = ur + tr;
+            uIm[j] = ui + ti;
+            vRe[j] = ur - tr;
+            vIm[j] = ui - ti;
+        }
+    }
+}
 #endif
 
 } // namespace
@@ -446,6 +538,34 @@ void complexMulAccumulateScalar(
     for (size_t i = 0; i < count; ++i) {
         accRe[i] += aRe[i] * bRe[i] - aIm[i] * bIm[i];
         accIm[i] += aRe[i] * bIm[i] + aIm[i] * bRe[i];
+    }
+}
+
+void fftButterflyStageScalar(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    const size_t len = half << 1u;
+    for (size_t i = 0; i < n; i += len) {
+        float* uRe = re + i;
+        float* uIm = im + i;
+        float* vRe = uRe + half;
+        float* vIm = uIm + half;
+        for (size_t j = 0; j < half; ++j) {
+            const float wr = stageTwRe[j];
+            const float wi = stageTwIm[j] * sign;
+            const float vr = vRe[j];
+            const float vi = vIm[j];
+            const float tr = vr * wr - vi * wi;
+            const float ti = vr * wi + vi * wr;
+            const float ur = uRe[j];
+            const float ui = uIm[j];
+            uRe[j] = ur + tr;
+            uIm[j] = ui + ti;
+            vRe[j] = ur - tr;
+            vIm[j] = ui - ti;
+        }
     }
 }
 
@@ -674,6 +794,73 @@ void interleaveStereo(
     for (; i < frameCount; ++i) {
         interleaved[i * 2] = left[i];
         interleaved[i * 2 + 1] = right[i];
+    }
+}
+
+void deinterleave(
+    const float* interleaved, float* const* planarChannels, size_t channelCount, size_t frameCount) noexcept {
+    if (!interleaved || !planarChannels || channelCount == 0 || frameCount == 0) return;
+    if (channelCount == 1 && planarChannels[0]) {
+        std::copy(interleaved, interleaved + frameCount, planarChannels[0]);
+        return;
+    }
+    if (channelCount == 2 && planarChannels[0] && planarChannels[1]) {
+        deinterleaveStereo(interleaved, planarChannels[0], planarChannels[1], frameCount);
+        return;
+    }
+    for (size_t ch = 0; ch < channelCount; ++ch) {
+        float* dst = planarChannels[ch];
+        if (!dst) continue;
+        for (size_t i = 0; i < frameCount; ++i) {
+            dst[i] = interleaved[i * channelCount + ch];
+        }
+    }
+}
+
+void interleave(
+    const float* const* planarChannels, float* interleaved, size_t channelCount, size_t frameCount) noexcept {
+    if (!planarChannels || !interleaved || channelCount == 0 || frameCount == 0) return;
+    if (channelCount == 1 && planarChannels[0]) {
+        std::copy(planarChannels[0], planarChannels[0] + frameCount, interleaved);
+        return;
+    }
+    if (channelCount == 2 && planarChannels[0] && planarChannels[1]) {
+        interleaveStereo(planarChannels[0], planarChannels[1], interleaved, frameCount);
+        return;
+    }
+    for (size_t i = 0; i < frameCount; ++i) {
+        float* frameOut = interleaved + i * channelCount;
+        for (size_t ch = 0; ch < channelCount; ++ch) {
+            frameOut[ch] = planarChannels[ch] ? planarChannels[ch][i] : 0.0f;
+        }
+    }
+}
+
+void fftButterflyStage(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    if (!re || !im || !stageTwRe || !stageTwIm || n < 2 || half == 0) return;
+    switch (activeSimdLevel()) {
+#if defined(AUDIO_DSP_ARCH_X86_FAMILY)
+        case SimdLevel::Avx2Fma:
+            detail::fftButterflyStageAvx2(re, im, n, half, stageTwRe, stageTwIm, sign);
+            return;
+#endif
+#if defined(AUDIO_DSP_HAS_SSE2_INTRINSICS)
+        case SimdLevel::Sse2:
+            fftButterflyStageSse2(re, im, n, half, stageTwRe, stageTwIm, sign);
+            return;
+#endif
+#if defined(AUDIO_DSP_HAS_NEON_INTRINSICS)
+        case SimdLevel::Neon:
+            fftButterflyStageNeon(re, im, n, half, stageTwRe, stageTwIm, sign);
+            return;
+#endif
+        default:
+            detail::fftButterflyStageScalar(re, im, n, half, stageTwRe, stageTwIm, sign);
+            return;
     }
 }
 

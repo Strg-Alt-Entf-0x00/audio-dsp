@@ -4,37 +4,39 @@
 #include <cstring>
 #include <new>
 
+#include "audio_dsp/analysis.h"
+#include "audio_dsp/binaural.h"
 #include "audio_dsp/biquad_filter.h"
+#include "audio_dsp/convolver.h"
+#include "audio_dsp/dither.h"
+#include "audio_dsp/dynamics.h"
 #include "audio_dsp/equalizer.h"
 #include "audio_dsp/loudness.h"
 #include "audio_dsp/mastering_dsp.h"
+#include "audio_dsp/nonlinear.h"
+#include "audio_dsp/pitch_shifter.h"
 #include "audio_dsp/resampler.h"
+#include "audio_dsp/reverb.h"
 #include "audio_dsp/simd.h"
+#include "audio_dsp/spatial_3d.h"
 #include "audio_dsp/time_stretcher.h"
 
-struct adsp_biquad {
-    audio_dsp::BiquadFilter impl;
-};
-
-struct adsp_equalizer {
-    audio_dsp::Equalizer impl;
-};
-
-struct adsp_limiter {
-    audio_dsp::TruePeakLimiter impl;
-};
-
-struct adsp_loudness {
-    audio_dsp::LoudnessMeter impl;
-};
-
-struct adsp_resampler {
-    audio_dsp::SampleRateConverter impl;
-};
-
-struct adsp_stretcher {
-    audio_dsp::TimeStretcher impl;
-};
+struct adsp_biquad { audio_dsp::BiquadFilter impl; };
+struct adsp_equalizer { audio_dsp::Equalizer impl; };
+struct adsp_limiter { audio_dsp::TruePeakLimiter impl; };
+struct adsp_loudness { audio_dsp::LoudnessMeter impl; };
+struct adsp_resampler { audio_dsp::SampleRateConverter impl; };
+struct adsp_stretcher { audio_dsp::TimeStretcher impl; };
+struct adsp_compressor { audio_dsp::Compressor impl; };
+struct adsp_transient_shaper { audio_dsp::TransientShaper impl; };
+struct adsp_waveshaper { audio_dsp::Waveshaper impl; };
+struct adsp_convolver { audio_dsp::PartitionedConvolver impl; };
+struct adsp_pitch_shifter { audio_dsp::PitchShifter impl; };
+struct adsp_dither { audio_dsp::WordLengthReducer impl; };
+struct adsp_reverb { audio_dsp::Reverb impl; };
+struct adsp_binaural { audio_dsp::BinauralRenderer impl; };
+struct adsp_level_meter { audio_dsp::LevelMeter impl; };
+struct adsp_ambi_rotator { audio_dsp::AmbisonicRotator impl; };
 
 namespace {
 
@@ -60,6 +62,47 @@ audio_dsp::ResamplerQuality mapQuality(adsp_resampler_quality q) noexcept {
         case ADSP_RESAMPLER_MASTERING: return audio_dsp::ResamplerQuality::Mastering;
     }
     return audio_dsp::ResamplerQuality::High;
+}
+
+audio_dsp::NonlinearCurve mapCurve(adsp_nonlinear_curve c) noexcept {
+    switch (c) {
+        case ADSP_CURVE_HARD_CLIP:       return audio_dsp::NonlinearCurve::HardClip;
+        case ADSP_CURVE_SOFT_CLIP_CUBIC: return audio_dsp::NonlinearCurve::SoftClipCubic;
+        case ADSP_CURVE_TANH:            return audio_dsp::NonlinearCurve::Tanh;
+        case ADSP_CURVE_ARCTAN:          return audio_dsp::NonlinearCurve::Arctan;
+        case ADSP_CURVE_TUBE_ASYMMETRIC: return audio_dsp::NonlinearCurve::TubeAsymmetric;
+        case ADSP_CURVE_TAPE_SATURATION: return audio_dsp::NonlinearCurve::TapeSaturation;
+    }
+    return audio_dsp::NonlinearCurve::Tanh;
+}
+
+audio_dsp::AntialiasMode mapAaMode(adsp_antialias_mode m) noexcept {
+    switch (m) {
+        case ADSP_AA_NONE:  return audio_dsp::AntialiasMode::None;
+        case ADSP_AA_ADAA1: return audio_dsp::AntialiasMode::Adaa1;
+        case ADSP_AA_ADAA2: return audio_dsp::AntialiasMode::Adaa2;
+    }
+    return audio_dsp::AntialiasMode::Adaa1;
+}
+
+audio_dsp::DitherMode mapDither(adsp_dither_mode d) noexcept {
+    switch (d) {
+        case ADSP_DITHER_NONE:          return audio_dsp::DitherMode::None;
+        case ADSP_DITHER_RPDF:          return audio_dsp::DitherMode::Rpdf;
+        case ADSP_DITHER_TPDF:          return audio_dsp::DitherMode::Tpdf;
+        case ADSP_DITHER_HIGHPASS_TPDF: return audio_dsp::DitherMode::HighPassTpdf;
+    }
+    return audio_dsp::DitherMode::HighPassTpdf;
+}
+
+audio_dsp::NoiseShapingMode mapShaping(adsp_noise_shaping_mode s) noexcept {
+    switch (s) {
+        case ADSP_SHAPING_NONE:        return audio_dsp::NoiseShapingMode::None;
+        case ADSP_SHAPING_FIRST_ORDER: return audio_dsp::NoiseShapingMode::FirstOrder;
+        case ADSP_SHAPING_F_WEIGHTED:  return audio_dsp::NoiseShapingMode::FWeighted;
+        case ADSP_SHAPING_E_WEIGHTED:  return audio_dsp::NoiseShapingMode::EWeighted;
+    }
+    return audio_dsp::NoiseShapingMode::FWeighted;
 }
 
 }  // namespace
@@ -441,6 +484,562 @@ void adsp_stretcher_reset(adsp_stretcher* handle) {
     if (handle) {
         handle->impl.reset();
     }
+}
+
+/* Studio Compressor */
+adsp_compressor* adsp_compressor_create(void) {
+    return new (std::nothrow) adsp_compressor{};
+}
+
+void adsp_compressor_destroy(adsp_compressor* handle) {
+    delete handle;
+}
+
+adsp_status adsp_compressor_prepare(adsp_compressor* handle, double sample_rate) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.setSampleRate(sample_rate);
+    return ADSP_OK;
+}
+
+adsp_status adsp_compressor_set_params(adsp_compressor* handle, const adsp_compressor_params* params) {
+    if (!handle || !params) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    audio_dsp::CompressorParams p{};
+    p.thresholdDb = params->threshold_db;
+    p.ratio = params->ratio;
+    p.kneeDb = params->knee_db;
+    p.attackMs = params->attack_ms;
+    p.releaseMs = params->release_ms;
+    p.makeupGainDb = params->makeup_gain_db;
+    p.stereoLink = params->stereo_link;
+    p.sidechainHpfHz = params->sidechain_hpf_hz;
+    p.lookaheadMs = params->lookahead_ms;
+    p.detection = params->rms_detection ? audio_dsp::DetectionMode::Rms : audio_dsp::DetectionMode::Peak;
+    p.topology = params->feedback_topology ? audio_dsp::CompressorTopology::FeedBack
+                                           : audio_dsp::CompressorTopology::FeedForward;
+    p.autoMakeup = params->auto_makeup != 0;
+    p.upward = params->upward != 0;
+    p.maxUpwardBoostDb = params->max_upward_boost_db;
+    handle->impl.setParams(p);
+    return ADSP_OK;
+}
+
+size_t adsp_compressor_latency_frames(const adsp_compressor* handle) {
+    return handle ? handle->impl.latencyFrames() : 0;
+}
+
+float adsp_compressor_gain_reduction_db(const adsp_compressor* handle) {
+    return handle ? handle->impl.gainReductionDb() : 0.0f;
+}
+
+adsp_status adsp_compressor_process_stereo(adsp_compressor* handle,
+                                           float* interleaved_stereo,
+                                           size_t num_frames) {
+    if (!handle || (!interleaved_stereo && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleavedStereo(interleaved_stereo, num_frames);
+    return ADSP_OK;
+}
+
+adsp_status adsp_compressor_process_stereo_sidechain(adsp_compressor* handle,
+                                                     float* interleaved_stereo,
+                                                     const float* interleaved_sidechain,
+                                                     size_t num_frames) {
+    if (!handle || (!interleaved_stereo && num_frames > 0) || (!interleaved_sidechain && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleavedStereoWithSidechain(interleaved_stereo, interleaved_sidechain, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_compressor_reset(adsp_compressor* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Transient Shaper */
+adsp_transient_shaper* adsp_transient_shaper_create(void) {
+    return new (std::nothrow) adsp_transient_shaper{};
+}
+
+void adsp_transient_shaper_destroy(adsp_transient_shaper* handle) {
+    delete handle;
+}
+
+adsp_status adsp_transient_shaper_configure(adsp_transient_shaper* handle,
+                                            double sample_rate,
+                                            double attack_db,
+                                            double sustain_db) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.setSampleRate(sample_rate);
+    audio_dsp::TransientShaperParams p{};
+    p.attackDb = attack_db;
+    p.sustainDb = sustain_db;
+    handle->impl.setParams(p);
+    return ADSP_OK;
+}
+
+adsp_status adsp_transient_shaper_process_stereo(adsp_transient_shaper* handle,
+                                                 float* interleaved_stereo,
+                                                 size_t num_frames) {
+    if (!handle || (!interleaved_stereo && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleavedStereo(interleaved_stereo, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_transient_shaper_reset(adsp_transient_shaper* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Waveshaper */
+adsp_waveshaper* adsp_waveshaper_create(void) {
+    return new (std::nothrow) adsp_waveshaper{};
+}
+
+void adsp_waveshaper_destroy(adsp_waveshaper* handle) {
+    delete handle;
+}
+
+adsp_status adsp_waveshaper_configure(adsp_waveshaper* handle,
+                                      double sample_rate,
+                                      size_t num_channels,
+                                      adsp_nonlinear_curve curve,
+                                      adsp_antialias_mode aa_mode,
+                                      size_t oversampling_factor,
+                                      double drive_db,
+                                      double wet_mix,
+                                      int dc_block) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        audio_dsp::WaveshaperConfig cfg{};
+        cfg.sampleRateHz = sample_rate;
+        cfg.channels = num_channels;
+        cfg.curve = mapCurve(curve);
+        cfg.antialias = mapAaMode(aa_mode);
+        cfg.oversamplingFactor = oversampling_factor;
+        cfg.driveDb = drive_db;
+        cfg.wetMix = wet_mix;
+        cfg.dcBlock = (dc_block != 0);
+        return handle->impl.configure(cfg) ? ADSP_OK : ADSP_ERR_INVALID_ARG;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_waveshaper_process_interleaved(adsp_waveshaper* handle,
+                                                float* interleaved,
+                                                size_t num_frames) {
+    if (!handle || (!interleaved && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleaved(interleaved, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_waveshaper_reset(adsp_waveshaper* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Partitioned Convolver */
+adsp_convolver* adsp_convolver_create(void) {
+    return new (std::nothrow) adsp_convolver{};
+}
+
+void adsp_convolver_destroy(adsp_convolver* handle) {
+    delete handle;
+}
+
+adsp_status adsp_convolver_load_ir(adsp_convolver* handle,
+                                   const float* ir,
+                                   size_t ir_length,
+                                   size_t num_channels,
+                                   size_t partition_size,
+                                   adsp_convolution_mode mode) {
+    if (!handle || !ir || ir_length == 0) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        const auto m = (mode == ADSP_CONV_NON_UNIFORM) ? audio_dsp::ConvolutionMode::NonUniform
+                                                       : audio_dsp::ConvolutionMode::Uniform;
+        return handle->impl.loadImpulseResponse(ir, ir_length, num_channels, partition_size, m)
+            ? ADSP_OK
+            : ADSP_ERR_INVALID_ARG;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_convolver_process_stereo(adsp_convolver* handle,
+                                          float* interleaved_stereo,
+                                          size_t num_frames) {
+    if (!handle || (!interleaved_stereo && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleavedStereo(interleaved_stereo, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_convolver_reset(adsp_convolver* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Pitch Shifter */
+adsp_pitch_shifter* adsp_pitch_shifter_create(void) {
+    return new (std::nothrow) adsp_pitch_shifter{};
+}
+
+void adsp_pitch_shifter_destroy(adsp_pitch_shifter* handle) {
+    delete handle;
+}
+
+adsp_status adsp_pitch_shifter_configure(adsp_pitch_shifter* handle,
+                                         int sample_rate_hz,
+                                         int channels,
+                                         int preserve_formants) {
+    if (!handle || sample_rate_hz <= 0 || channels <= 0) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        audio_dsp::PitchShiftConfig cfg{};
+        cfg.sampleRateHz = sample_rate_hz;
+        cfg.channels = channels;
+        cfg.preserveFormants = (preserve_formants != 0);
+        handle->impl.configure(cfg);
+        return ADSP_OK;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_pitch_shifter_set_semitones(adsp_pitch_shifter* handle, double semitones) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        handle->impl.setSemitones(semitones);
+        return ADSP_OK;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_pitch_shifter_push_interleaved(adsp_pitch_shifter* handle,
+                                                const float* samples,
+                                                size_t num_frames) {
+    if (!handle || (!samples && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        handle->impl.pushInterleaved(samples, num_frames);
+        return ADSP_OK;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+size_t adsp_pitch_shifter_available_frames(const adsp_pitch_shifter* handle) {
+    return handle ? handle->impl.availableFrames() : 0;
+}
+
+size_t adsp_pitch_shifter_pop_interleaved(adsp_pitch_shifter* handle,
+                                          float* out_samples,
+                                          size_t max_frames) {
+    return handle ? handle->impl.popInterleaved(out_samples, max_frames) : 0;
+}
+
+adsp_status adsp_pitch_shifter_flush(adsp_pitch_shifter* handle) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        handle->impl.flush();
+        return ADSP_OK;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+void adsp_pitch_shifter_reset(adsp_pitch_shifter* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* WordLengthReducer / Dither */
+adsp_dither* adsp_dither_create(void) {
+    return new (std::nothrow) adsp_dither{};
+}
+
+void adsp_dither_destroy(adsp_dither* handle) {
+    delete handle;
+}
+
+adsp_status adsp_dither_configure(adsp_dither* handle,
+                                  int target_bits,
+                                  adsp_dither_mode dither,
+                                  adsp_noise_shaping_mode shaping,
+                                  double sample_rate,
+                                  size_t num_channels) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        audio_dsp::WordLengthConfig cfg{};
+        cfg.targetBits = target_bits;
+        cfg.dither = mapDither(dither);
+        cfg.shaping = mapShaping(shaping);
+        cfg.sampleRate = sample_rate;
+        cfg.numChannels = num_channels;
+        handle->impl.configure(cfg);
+        return ADSP_OK;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_dither_process_interleaved(adsp_dither* handle,
+                                            const float* input,
+                                            float* output,
+                                            size_t num_channels,
+                                            size_t num_frames) {
+    if (!handle || (!input && num_frames > 0) || (!output && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleaved(input, output, num_channels, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_dither_reset(adsp_dither* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* 16-Channel FDN Reverb */
+adsp_reverb* adsp_reverb_create(void) {
+    return new (std::nothrow) adsp_reverb{};
+}
+
+void adsp_reverb_destroy(adsp_reverb* handle) {
+    delete handle;
+}
+
+adsp_status adsp_reverb_configure(adsp_reverb* handle, const adsp_reverb_params* params) {
+    if (!handle || !params) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        audio_dsp::ReverbConfig cfg{};
+        cfg.sampleRateHz = params->sample_rate_hz;
+        cfg.rt60LowSeconds = params->rt60_low_seconds;
+        cfg.rt60HighSeconds = params->rt60_high_seconds;
+        cfg.dampingCrossoverHz = params->damping_crossover_hz;
+        cfg.roomSize = params->room_size;
+        cfg.preDelayMs = params->pre_delay_ms;
+        cfg.diffusion = params->diffusion;
+        cfg.modulationDepth = params->modulation_depth;
+        cfg.earlyLevel = params->early_level;
+        cfg.lateLevel = params->late_level;
+        cfg.wetMix = params->wet_mix;
+        cfg.stereoWidth = params->stereo_width;
+        return handle->impl.configure(cfg) ? ADSP_OK : ADSP_ERR_INVALID_ARG;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_reverb_process_stereo(adsp_reverb* handle,
+                                       float* interleaved_stereo,
+                                       size_t num_frames) {
+    if (!handle || (!interleaved_stereo && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleavedStereo(interleaved_stereo, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_reverb_reset(adsp_reverb* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Binaural / HRTF Renderer */
+adsp_binaural* adsp_binaural_create(void) {
+    return new (std::nothrow) adsp_binaural{};
+}
+
+void adsp_binaural_destroy(adsp_binaural* handle) {
+    delete handle;
+}
+
+adsp_status adsp_binaural_configure_default(adsp_binaural* handle,
+                                            double sample_rate,
+                                            size_t hrir_length) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    try {
+        return handle->impl.configureDefault(sample_rate, hrir_length) ? ADSP_OK : ADSP_ERR_INVALID_ARG;
+    } catch (...) {
+        return ADSP_ERR_INTERNAL;
+    }
+}
+
+adsp_status adsp_binaural_set_direction(adsp_binaural* handle,
+                                        double azimuth_rad,
+                                        double elevation_rad) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.setSourceDirection(azimuth_rad, elevation_rad);
+    return ADSP_OK;
+}
+
+adsp_status adsp_binaural_process_mono_to_stereo(adsp_binaural* handle,
+                                                 const float* mono_in,
+                                                 float* left_out,
+                                                 float* right_out,
+                                                 size_t num_frames) {
+    if (!handle || ((!mono_in || !left_out || !right_out) && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processMonoToStereo(mono_in, left_out, right_out, num_frames);
+    return ADSP_OK;
+}
+
+void adsp_binaural_reset(adsp_binaural* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Multi-Channel Level Meter */
+adsp_level_meter* adsp_level_meter_create(void) {
+    return new (std::nothrow) adsp_level_meter{};
+}
+
+void adsp_level_meter_destroy(adsp_level_meter* handle) {
+    delete handle;
+}
+
+adsp_status adsp_level_meter_configure(adsp_level_meter* handle,
+                                       double sample_rate,
+                                       size_t num_channels,
+                                       double rms_window_ms,
+                                       double peak_release_ms) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    return handle->impl.configure(sample_rate, num_channels, rms_window_ms, peak_release_ms)
+        ? ADSP_OK
+        : ADSP_ERR_INVALID_ARG;
+}
+
+adsp_status adsp_level_meter_process_interleaved(adsp_level_meter* handle,
+                                                 const float* interleaved,
+                                                 size_t num_frames) {
+    if (!handle || (!interleaved && num_frames > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.processInterleaved(interleaved, num_frames);
+    return ADSP_OK;
+}
+
+adsp_status adsp_level_meter_get_channel(const adsp_level_meter* handle,
+                                         size_t channel,
+                                         adsp_channel_level* out_level) {
+    if (!handle || !out_level || channel >= handle->impl.channels()) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    const auto m = handle->impl.channelMetrics(channel);
+    out_level->peak_dbfs = m.peakDbfs;
+    out_level->peak_hold_dbfs = m.peakHoldDbfs;
+    out_level->rms_dbfs = m.rmsDbfs;
+    out_level->crest_factor_db = m.crestFactorDb;
+    return ADSP_OK;
+}
+
+void adsp_level_meter_reset(adsp_level_meter* handle) {
+    if (handle) {
+        handle->impl.reset();
+    }
+}
+
+/* Ambisonics */
+adsp_status adsp_ambi_evaluate_basis(size_t order,
+                                     double azimuth_rad,
+                                     double elevation_rad,
+                                     int use_n3d,
+                                     float* out_weights) {
+    if (!out_weights || order > audio_dsp::Ambisonics::kMaxOrder) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    audio_dsp::Ambisonics::evaluateBasis(
+        order,
+        azimuth_rad,
+        elevation_rad,
+        use_n3d ? audio_dsp::AmbisonicNorm::N3D : audio_dsp::AmbisonicNorm::SN3D,
+        out_weights);
+    return ADSP_OK;
+}
+
+adsp_ambi_rotator* adsp_ambi_rotator_create(void) {
+    return new (std::nothrow) adsp_ambi_rotator{};
+}
+
+void adsp_ambi_rotator_destroy(adsp_ambi_rotator* handle) {
+    delete handle;
+}
+
+adsp_status adsp_ambi_rotator_configure(adsp_ambi_rotator* handle, size_t order, int use_n3d) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    return handle->impl.configure(
+               order, use_n3d ? audio_dsp::AmbisonicNorm::N3D : audio_dsp::AmbisonicNorm::SN3D)
+        ? ADSP_OK
+        : ADSP_ERR_INVALID_ARG;
+}
+
+adsp_status adsp_ambi_rotator_set_ypr(adsp_ambi_rotator* handle,
+                                      double yaw_rad,
+                                      double pitch_rad,
+                                      double roll_rad) {
+    if (!handle) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    handle->impl.setYawPitchRoll(yaw_rad, pitch_rad, roll_rad);
+    return ADSP_OK;
+}
+
+adsp_status adsp_ambi_rotator_process_planar(adsp_ambi_rotator* handle,
+                                             float* const* channel_ptrs,
+                                             size_t num_channels,
+                                             size_t num_frames) {
+    if (!handle || (!channel_ptrs && num_channels > 0)) {
+        return ADSP_ERR_INVALID_ARG;
+    }
+    audio_dsp::PlanarAudioView<float> view{channel_ptrs, num_channels, num_frames};
+    handle->impl.processPlanar(view);
+    return ADSP_OK;
 }
 
 }  // extern "C"

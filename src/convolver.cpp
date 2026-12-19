@@ -8,16 +8,22 @@
 namespace audio_dsp {
 
 bool PartitionedConvolver::loadImpulseResponse(
-    const float* ir, size_t irLength, size_t channels, size_t partitionSize) {
+    const float* ir,
+    size_t irLength,
+    size_t channels,
+    size_t partitionSize,
+    ConvolutionMode mode) {
     if (!ir || irLength == 0 || channels == 0 || channels > 8) {
         return false;
     }
     std::vector<std::vector<float>> perCh(channels, std::vector<float>(ir, ir + irLength));
-    return loadMultiChannelImpulseResponse(perCh, partitionSize);
+    return loadMultiChannelImpulseResponse(perCh, partitionSize, mode);
 }
 
 bool PartitionedConvolver::loadMultiChannelImpulseResponse(
-    const std::vector<std::vector<float>>& channelIrs, size_t partitionSize) {
+    const std::vector<std::vector<float>>& channelIrs,
+    size_t partitionSize,
+    ConvolutionMode mode) {
     if (channelIrs.empty() || channelIrs.size() > 8) {
         return false;
     }
@@ -29,25 +35,68 @@ bool PartitionedConvolver::loadMultiChannelImpulseResponse(
         return false;
     }
 
-    // Validate power-of-two partition size in [64, 2048]
     if (partitionSize < 64 || partitionSize > 2048 || (partitionSize & (partitionSize - 1)) != 0) {
         partitionSize = 256;
     }
 
     blockSize_ = partitionSize;
-    fftSize_ = partitionSize * 2;
-    if (!fft_.configure(fftSize_)) {
-        return false;
-    }
-    numBins_ = fft_.numBins();
     irLength_ = maxLen;
-    fftWs_.prepare(fftSize_);
-    fftTimeScratch_.resize(fftSize_);
-    accumRe_.resize(numBins_);
-    accumIm_.resize(numBins_);
+    mode_ = mode;
+    stages_.clear();
 
-    const size_t tailLen = (maxLen > blockSize_) ? (maxLen - blockSize_) : 0;
-    numTailPartitions_ = (tailLen + blockSize_ - 1) / blockSize_;
+    if (maxLen > blockSize_) {
+        if (mode == ConvolutionMode::Uniform) {
+            StagePlan plan{};
+            plan.blockSize = blockSize_;
+            plan.fftSize = blockSize_ * 2;
+            plan.irOffset = blockSize_;
+            const size_t tailLen = maxLen - blockSize_;
+            plan.numPartitions = (tailLen + blockSize_ - 1) / blockSize_;
+            if (!plan.fft.configure(plan.fftSize)) return false;
+            plan.numBins = plan.fft.numBins();
+            plan.fftWs.prepare(plan.fftSize);
+            plan.fftTimeScratch.resize(plan.fftSize);
+            plan.accumRe.resize(plan.numBins);
+            plan.accumIm.resize(plan.numBins);
+            stages_.push_back(std::move(plan));
+        } else {
+            // Gardner escalating power-of-two partitioning:
+            // Direct head covers [0, B).
+            // Stage 0 (M=B) covers [B, 2B), Stage 1 (M=2B) covers [2B, 4B), ...,
+            // Final stage (M = min(16*B, 8192)) covers all remaining taps [M, maxLen).
+            // Notice every stage starts at irOffset == M, guaranteeing exact 0-sample latency!
+            constexpr size_t kMaxStageBlock = 8192;
+            size_t curBlock = blockSize_;
+            size_t curOffset = blockSize_;
+
+            while (curOffset < maxLen) {
+                const size_t nextBlock = curBlock * 2;
+                const bool isLastStage = (nextBlock > kMaxStageBlock) ||
+                                         (curOffset + curBlock >= maxLen);
+                const size_t remaining = maxLen - curOffset;
+                const size_t numParts = isLastStage
+                    ? ((remaining + curBlock - 1) / curBlock)
+                    : 1; // Exactly 1 partition takes [curBlock, 2*curBlock) so next starts at 2*curBlock
+
+                StagePlan plan{};
+                plan.blockSize = curBlock;
+                plan.fftSize = curBlock * 2;
+                plan.irOffset = curOffset;
+                plan.numPartitions = numParts;
+                if (!plan.fft.configure(plan.fftSize)) return false;
+                plan.numBins = plan.fft.numBins();
+                plan.fftWs.prepare(plan.fftSize);
+                plan.fftTimeScratch.resize(plan.fftSize);
+                plan.accumRe.resize(plan.numBins);
+                plan.accumIm.resize(plan.numBins);
+                stages_.push_back(std::move(plan));
+
+                curOffset += numParts * curBlock;
+                if (isLastStage) break;
+                curBlock = nextBlock;
+            }
+        }
+    }
 
     channelStates_.clear();
     channelStates_.resize(channelIrs.size());
@@ -61,45 +110,50 @@ bool PartitionedConvolver::loadMultiChannelImpulseResponse(
         const size_t headCopy = std::min(blockSize_, srcIr.size());
         for (size_t i = 0; i < headCopy; ++i) {
             const float h = std::isfinite(srcIr[i]) ? std::clamp(srcIr[i], -1e6f, 1e6f) : 0.0f;
-            // Reversed order so contiguous history [newest - blockSize_ + 1 .. newest] dots directly
             st.headIrRev[blockSize_ - 1 - i] = h;
         }
         st.headHist.resize(blockSize_ * 2);
         st.headHist.clear();
         st.headWritePos = 0;
 
-        st.irPartRe.resize(numTailPartitions_);
-        st.irPartIm.resize(numTailPartitions_);
-        st.fdlRe.resize(numTailPartitions_);
-        st.fdlIm.resize(numTailPartitions_);
+        st.stages.resize(stages_.size());
+        for (size_t s = 0; s < stages_.size(); ++s) {
+            auto& plan = stages_[s];
+            auto& sst = st.stages[s];
 
-        for (size_t p = 0; p < numTailPartitions_; ++p) {
-            st.irPartRe[p].resize(numBins_);
-            st.irPartIm[p].resize(numBins_);
-            st.fdlRe[p].resize(numBins_);
-            st.fdlIm[p].resize(numBins_);
+            sst.irPartRe.resize(plan.numPartitions);
+            sst.irPartIm.resize(plan.numPartitions);
+            sst.fdlRe.resize(plan.numPartitions);
+            sst.fdlIm.resize(plan.numPartitions);
 
-            fftTimeScratch_.clear();
-            const size_t irOffset = blockSize_ + p * blockSize_;
-            if (irOffset < srcIr.size()) {
-                const size_t nCopy = std::min(blockSize_, srcIr.size() - irOffset);
-                for (size_t i = 0; i < nCopy; ++i) {
-                    const float h = srcIr[irOffset + i];
-                    fftTimeScratch_[i] = std::isfinite(h) ? std::clamp(h, -1e6f, 1e6f) : 0.0f;
+            for (size_t p = 0; p < plan.numPartitions; ++p) {
+                sst.irPartRe[p].resize(plan.numBins);
+                sst.irPartIm[p].resize(plan.numBins);
+                sst.fdlRe[p].resize(plan.numBins);
+                sst.fdlIm[p].resize(plan.numBins);
+
+                plan.fftTimeScratch.clear();
+                const size_t tapStart = plan.irOffset + p * plan.blockSize;
+                if (tapStart < srcIr.size()) {
+                    const size_t nCopy = std::min(plan.blockSize, srcIr.size() - tapStart);
+                    for (size_t i = 0; i < nCopy; ++i) {
+                        const float h = srcIr[tapStart + i];
+                        plan.fftTimeScratch[i] = std::isfinite(h) ? std::clamp(h, -1e6f, 1e6f) : 0.0f;
+                    }
                 }
+                plan.fft.forwardReal(
+                    plan.fftTimeScratch.data(),
+                    sst.irPartRe[p].data(),
+                    sst.irPartIm[p].data(),
+                    plan.fftWs);
             }
-            fft_.forwardReal(
-                fftTimeScratch_.data(),
-                st.irPartRe[p].data(),
-                st.irPartIm[p].data(),
-                fftWs_);
-        }
 
-        st.prevInputBlock.resize(blockSize_);
-        st.curInputBlock.resize(blockSize_);
-        st.tailOutBlock.resize(blockSize_);
-        st.blockFill = 0;
-        st.fdlHead = 0;
+            sst.prevInputBlock.resize(plan.blockSize);
+            sst.curInputBlock.resize(plan.blockSize);
+            sst.tailOutBlock.resize(plan.blockSize);
+            sst.blockFill = 0;
+            sst.fdlHead = 0;
+        }
     }
 
     reset();
@@ -110,71 +164,49 @@ void PartitionedConvolver::reset() noexcept {
     for (auto& st : channelStates_) {
         st.headHist.clear();
         st.headWritePos = 0;
-        for (auto& r : st.fdlRe) r.clear();
-        for (auto& im : st.fdlIm) im.clear();
-        st.fdlHead = 0;
-        st.prevInputBlock.clear();
-        st.curInputBlock.clear();
-        st.tailOutBlock.clear();
-        st.blockFill = 0;
+        for (auto& sst : st.stages) {
+            for (auto& r : sst.fdlRe) r.clear();
+            for (auto& im : sst.fdlIm) im.clear();
+            sst.fdlHead = 0;
+            sst.prevInputBlock.clear();
+            sst.curInputBlock.clear();
+            sst.tailOutBlock.clear();
+            sst.blockFill = 0;
+        }
     }
 }
 
-void PartitionedConvolver::computeTailBlock(ChannelState& st) noexcept {
-    if (numTailPartitions_ == 0) {
-        st.tailOutBlock.clear();
+void PartitionedConvolver::computeStageBlock(StagePlan& plan, StageChannelState& sst) noexcept {
+    if (plan.numPartitions == 0) {
+        sst.tailOutBlock.clear();
         return;
     }
 
-    // Overlap-Save input block: [prevInputBlock (B) | curInputBlock (B)]
-    // Wait: we want tail output for samples [B .. 2B-1], which convolves with
-    // h[B .. 2B-1] * x[0 .. B-1] + h[2B .. 3B-1] * x[-B .. -1] + ...!
-    // Look carefully at Overlap-Save indexing!
-    // If input FFT frame is [curInputBlock (length B), zeros (length B)] (Overlap-Add)
-    // OR Overlap-Save: if X_k is FFT of [x_old (B), x_new (B)], then the SECOND half
-    // [B .. 2B-1] of IFFT(X_k * H_p) equals linear convolution of x_new with h_p[0..B-1]
-    // PLUS carry-over from x_old!
-    // Specifically, for sample m in [0 .. B-1] of the NEXT output block (absolute index n = t0 + B + m):
-    //   y_tail[t0 + B + m] = sum_{p=0}^{P-1} sum_{k=0}^{B-1} h_p[k] * x[t0 + B + m - (B + p*B + k)]
-    //                      = sum_{p=0}^{P-1} sum_{k=0}^{B-1} h_p[k] * x[t0 - p*B + m - k]
-    // Look at the argument x[t0 - p*B + m - k] for m in [0..B-1] and k in [0..B-1]:
-    //   m - k ranges from -(B-1) to +(B-1)!
-    //   So it needs BOTH block (p+1) [t0 - (p+1)*B .. t0 - p*B - 1] AND block p [t0 - p*B .. t0 - p*B + B - 1]!
-    //   In Overlap-Save with block = [prevBlock (t0 - B .. t0 - 1), curBlock (t0 .. t0 + B - 1)]:
-    //   The second half [B .. 2B-1] of circular convolution of [prevBlock, curBlock] with [h_0, 0]
-    //   at index (B + m) is sum_{k=0}^{B-1} h_0[k] * input[B + m - k]
-    //   where input[B + j] = curBlock[j] = x[t0 + j] and input[j] = prevBlock[j] = x[t0 - B + j]!
-    //   Therefore input[B + m - k] = x[t0 + m - k] — EXACT MATCH!!
-    std::memcpy(fftTimeScratch_.data(), st.prevInputBlock.data(), blockSize_ * sizeof(float));
-    std::memcpy(fftTimeScratch_.data() + blockSize_, st.curInputBlock.data(), blockSize_ * sizeof(float));
+    const size_t M = plan.blockSize;
+    std::memcpy(plan.fftTimeScratch.data(), sst.prevInputBlock.data(), M * sizeof(float));
+    std::memcpy(plan.fftTimeScratch.data() + M, sst.curInputBlock.data(), M * sizeof(float));
 
-    // Advance FDL slot and store current block's spectrum
-    st.fdlHead = (st.fdlHead == 0) ? (numTailPartitions_ - 1) : (st.fdlHead - 1);
-    fft_.forwardReal(
-        fftTimeScratch_.data(),
-        st.fdlRe[st.fdlHead].data(),
-        st.fdlIm[st.fdlHead].data(),
-        fftWs_);
+    sst.fdlHead = (sst.fdlHead == 0) ? (plan.numPartitions - 1) : (sst.fdlHead - 1);
+    plan.fft.forwardReal(
+        plan.fftTimeScratch.data(),
+        sst.fdlRe[sst.fdlHead].data(),
+        sst.fdlIm[sst.fdlHead].data(),
+        plan.fftWs);
 
-    // Accumulate frequency-domain products across all tail partitions using SIMD
-    accumRe_.clear();
-    accumIm_.clear();
-    for (size_t p = 0; p < numTailPartitions_; ++p) {
-        const size_t fdlIdx = (st.fdlHead + p) % numTailPartitions_;
+    plan.accumRe.clear();
+    plan.accumIm.clear();
+    for (size_t p = 0; p < plan.numPartitions; ++p) {
+        const size_t fdlIdx = (sst.fdlHead + p) % plan.numPartitions;
         simd::complexMulAccumulate(
-            accumRe_.data(), accumIm_.data(),
-            st.fdlRe[fdlIdx].data(), st.fdlIm[fdlIdx].data(),
-            st.irPartRe[p].data(), st.irPartIm[p].data(),
-            numBins_);
+            plan.accumRe.data(), plan.accumIm.data(),
+            sst.fdlRe[fdlIdx].data(), sst.fdlIm[fdlIdx].data(),
+            sst.irPartRe[p].data(), sst.irPartIm[p].data(),
+            plan.numBins);
     }
 
-    fft_.inverseReal(accumRe_.data(), accumIm_.data(), fftTimeScratch_.data(), fftWs_);
-
-    // Valid linear convolution sits in the second half [blockSize_ .. 2*blockSize_ - 1]
-    std::memcpy(st.tailOutBlock.data(), fftTimeScratch_.data() + blockSize_, blockSize_ * sizeof(float));
-
-    // Shift curInputBlock -> prevInputBlock for next partition boundary
-    std::memcpy(st.prevInputBlock.data(), st.curInputBlock.data(), blockSize_ * sizeof(float));
+    plan.fft.inverseReal(plan.accumRe.data(), plan.accumIm.data(), plan.fftTimeScratch.data(), plan.fftWs);
+    std::memcpy(sst.tailOutBlock.data(), plan.fftTimeScratch.data() + M, M * sizeof(float));
+    std::memcpy(sst.prevInputBlock.data(), sst.curInputBlock.data(), M * sizeof(float));
 }
 
 void PartitionedConvolver::processChannel(size_t channel, float* samples, size_t frameCount) noexcept {
@@ -185,31 +217,31 @@ void PartitionedConvolver::processChannel(size_t channel, float* samples, size_t
     ScopedNoDenormals noDenormals;
     auto& st = channelStates_[channel];
     const float* headIrRev = st.headIrRev.data();
+    const size_t numStages = stages_.size();
 
     for (size_t i = 0; i < frameCount; ++i) {
         const float x = std::isfinite(samples[i]) ? std::clamp(samples[i], -1e6f, 1e6f) : 0.0f;
 
-        // Write into double-mirrored circular history for contiguous SIMD dot product
         const size_t w = st.headWritePos;
         st.headHist[w] = x;
         st.headHist[w + blockSize_] = x;
         const float* histWindow = st.headHist.data() + w + 1;
-        const float headOut = simd::dotProduct(histWindow, headIrRev, blockSize_);
+        float y = simd::dotProduct(histWindow, headIrRev, blockSize_);
         st.headWritePos = (w + 1 == blockSize_) ? 0 : (w + 1);
 
-        // Add precomputed tail contribution (0 latency!) and accumulate current block
-        const float tailOut = (numTailPartitions_ > 0) ? st.tailOutBlock[st.blockFill] : 0.0f;
-        const float y = headOut + tailOut;
-        samples[i] = std::isfinite(y) ? y : 0.0f;
-
-        if (numTailPartitions_ > 0) {
-            st.curInputBlock[st.blockFill] = x;
-            ++st.blockFill;
-            if (st.blockFill == blockSize_) {
-                computeTailBlock(st);
-                st.blockFill = 0;
+        for (size_t s = 0; s < numStages; ++s) {
+            auto& plan = stages_[s];
+            auto& sst = st.stages[s];
+            y += sst.tailOutBlock[sst.blockFill];
+            sst.curInputBlock[sst.blockFill] = x;
+            ++sst.blockFill;
+            if (sst.blockFill == plan.blockSize) {
+                computeStageBlock(plan, sst);
+                sst.blockFill = 0;
             }
         }
+
+        samples[i] = std::isfinite(y) ? y : 0.0f;
     }
 }
 
@@ -229,6 +261,16 @@ void PartitionedConvolver::processInterleavedStereo(float* interleavedSamples, s
         processChannel(1, right, n);
         simd::interleaveStereo(left, right, ptr, n);
         offset += n;
+    }
+}
+
+void PartitionedConvolver::processPlanar(const PlanarAudioView<float>& view) noexcept {
+    if (!view.valid()) return;
+    const size_t chCount = std::min(view.channelCount, channelStates_.size());
+    for (size_t ch = 0; ch < chCount; ++ch) {
+        if (view.channels[ch]) {
+            processChannel(ch, view.channels[ch], view.frameCount);
+        }
     }
 }
 

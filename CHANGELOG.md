@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Multi-Channel Core & Delay Primitives (`core.h`, `delay_line.h`)**: Added `RealtimeSafety` tiers, `ChannelLayout` (Mono..7.1.4 & Ambisonics Orders 1–5), `ProcessSpec`, owning 32-byte-aligned planar `AudioBuffer<T>` (up to 64 channels), wait-free cache-line-padded `SpscRingBuffer<T>`, `FractionalDelayLine` (Nearest, Linear, Hermite3, Lagrange3, Thiran1 Allpass), and 16-tap stereo `MultitapDelay`.
+- **SIMD-Vectorized FFT & N-Channel Layout Conversion (`simd.h`, `fft.h`)**: Added runtime-dispatched AVX2+FMA / SSE2 / ARM64 NEON / Scalar `fftButterflyStage` kernels powering `FftEngine<float>` and generic N-channel `deinterleave`/`interleave` utilities.
+- **Scientific Audio Analysis Suite (`analysis.h`)**: Added multi-channel `LevelMeter` (Peak/PeakHold/RMS/Crest), 8th-order polyphase `HilbertTransform` (analytic signal, envelope, SSB frequency shift), `SpectralFeatureExtractor` (ZCR, Centroid, Bandwidth, Flatness, Rolloff, Flux, Crest), `DistortionAnalyzer` (THD, THD+N, SINAD, SNR, H2..H10 dBc), and Welch `TransferFunctionAnalyzer` (FRF magnitude/phase + coherence).
+- **ADAA Antialiased Saturation & Dynamics v2 (`nonlinear.h`, `dynamics.h`)**: Added `Waveshaper` with 6 curves, exact closed-form `ADAA1`/`ADAA2`, 1x–16x oversampling, and DC blocking; upgraded `Compressor` with external sidechain ducking, 0–20 ms lookahead, upward compression, and N-channel planar processing; added zero-latency dual-envelope `TransientShaper`.
+- **Non-Uniform Gardner Partitioned Convolution (`convolver.h`)**: Added `ConvolutionMode::NonUniform` escalating power-of-two FFT stages (zero algorithmic latency) and multi-channel `processPlanar()`.
+- **3D Spatial Audio, HOA Ambisonics, Binaural HRTF & FDN Reverb (`spatial_3d.h`, `binaural.h`, `reverb.h`)**: Added Right-Handed 3D math (`Vec3`, `Quat`), `SpatialSourceProcessor` (distance, directivity, air absorption, Doppler), `Ambisonics` & `AmbisonicRotator` (Orders 1–5, ACN, SN3D/N3D, Max-rE, exact Ivanic-Ruedenberg rotation), `SpeakerPanner` (2D/3D VBAP, DBAP, Ambisonic mode-matching decoder), `SurroundTools::downmix()`, `BassManager`, `BinauralRenderer` (ITD-decoupled spherical HRIR interpolation + analytical spherical-head HRTF), and 16-channel orthonormal Hadamard FDN `Reverb`.
+- **Expanded C11 ABI (`c_api.h`)**: Exposed opaque C11 handles for Compressor, TransientShaper, Waveshaper, PartitionedConvolver, PitchShifter, WordLengthReducer, Reverb, BinauralRenderer, LevelMeter, and Ambisonics.
+
 ### Fixed
 
 - Preserve precision in SIMD test references and reject overflowing aligned-buffer sizes.

@@ -238,6 +238,267 @@ struct InterleavedAudioView {
 };
 
 /**
+ * Real-time execution classification for DSP processors.
+ */
+enum class RealtimeSafety : uint8_t {
+    HardRealtime = 0,       ///< Guaranteed zero heap allocations, zero blocking locks in process*().
+    SoftRealtimeStreaming,  ///< Streaming/variable-rate processors with bounded queue growth.
+    OfflineOrControl        ///< Configuration, analysis-offline, or preparation-only operations.
+};
+
+/**
+ * Standard speaker and spatial channel layouts (SMPTE / ITU-R / ACN order).
+ */
+enum class ChannelLayout : uint8_t {
+    Unknown = 0,
+    Mono,           ///< 1 ch:  C
+    Stereo,         ///< 2 ch:  L, R
+    Quad,           ///< 4 ch:  L, R, Ls, Rs
+    Surround51,     ///< 6 ch:  L, R, C, LFE, Ls, Rs
+    Surround71,     ///< 8 ch:  L, R, C, LFE, Ls, Rs, Lrs, Rrs
+    Atmos512,       ///< 8 ch:  L, R, C, LFE, Ls, Rs, Ltf, Rtf
+    Atmos714,       ///< 12 ch: L, R, C, LFE, Ls, Rs, Lrs, Rrs, Ltf, Rtf, Ltr, Rtr
+    AmbisonicFoa,   ///< 4 ch:  ACN 0..3  (Order 1)
+    AmbisonicHoa2,  ///< 9 ch:  ACN 0..8  (Order 2)
+    AmbisonicHoa3,  ///< 16 ch: ACN 0..15 (Order 3)
+    AmbisonicHoa4,  ///< 25 ch: ACN 0..24 (Order 4)
+    AmbisonicHoa5   ///< 36 ch: ACN 0..35 (Order 5)
+};
+
+[[nodiscard]] constexpr size_t channelCountForLayout(ChannelLayout layout) noexcept {
+    switch (layout) {
+        case ChannelLayout::Mono:          return 1;
+        case ChannelLayout::Stereo:        return 2;
+        case ChannelLayout::Quad:          return 4;
+        case ChannelLayout::Surround51:    return 6;
+        case ChannelLayout::Surround71:    return 8;
+        case ChannelLayout::Atmos512:      return 8;
+        case ChannelLayout::Atmos714:      return 12;
+        case ChannelLayout::AmbisonicFoa:  return 4;
+        case ChannelLayout::AmbisonicHoa2: return 9;
+        case ChannelLayout::AmbisonicHoa3: return 16;
+        case ChannelLayout::AmbisonicHoa4: return 25;
+        case ChannelLayout::AmbisonicHoa5: return 36;
+        default:                           return 0;
+    }
+}
+
+/**
+ * Unified processing specification passed during preparation/configuration.
+ */
+struct ProcessSpec {
+    double sampleRateHz = 48000.0;
+    size_t maxBlockSize = 512;
+    size_t channelCount = 2;
+    ChannelLayout layout = ChannelLayout::Stereo;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return std::isfinite(sampleRateHz) && sampleRateHz >= 8000.0 && sampleRateHz <= 384000.0 &&
+               maxBlockSize > 0 && channelCount > 0 && channelCount <= 64;
+    }
+};
+
+/**
+ * Owning, 32-byte SIMD-aligned planar multi-channel PCM buffer.
+ * Each channel is stored contiguously and aligned to AUDIO_DSP_SIMD_ALIGNMENT bytes,
+ * allowing zero-copy PlanarAudioView interop and efficient interleaved conversion
+ * (e.g. for external audio-io backends).
+ */
+template <typename T = float>
+class AudioBuffer {
+    static_assert(std::is_floating_point_v<T>, "AudioBuffer requires float or double");
+
+public:
+    AudioBuffer() noexcept = default;
+    AudioBuffer(size_t channels, size_t frames) { resize(channels, frames); }
+
+    void resize(ChannelLayout layout, size_t frames) {
+        resize(channelCountForLayout(layout), frames);
+    }
+
+    void resize(size_t channels, size_t frames) {
+        channelCount_ = channels;
+        frameCount_ = frames;
+        if (channels == 0 || frames == 0) {
+            stride_ = 0;
+            storage_.resize(0);
+            channelPtrs_.fill(nullptr);
+            return;
+        }
+        constexpr size_t kAlignElems = AUDIO_DSP_SIMD_ALIGNMENT / sizeof(T);
+        stride_ = ((frames + kAlignElems - 1) / kAlignElems) * kAlignElems;
+        if (channels > kMaxStaticChannels) {
+            throw std::length_error("AudioBuffer supports up to 64 channels");
+        }
+        storage_.resize(channels * stride_);
+        for (size_t ch = 0; ch < channels; ++ch) {
+            channelPtrs_[ch] = storage_.data() + ch * stride_;
+        }
+        for (size_t ch = channels; ch < kMaxStaticChannels; ++ch) {
+            channelPtrs_[ch] = nullptr;
+        }
+    }
+
+    void clear() noexcept { storage_.clear(); }
+
+    void clearChannel(size_t ch) noexcept {
+        if (ch < channelCount_ && frameCount_ > 0) {
+            std::memset(channelPtrs_[ch], 0, frameCount_ * sizeof(T));
+        }
+    }
+
+    void copyFromInterleaved(const T* interleaved, size_t channels, size_t frames) noexcept {
+        if (!interleaved || channels == 0 || frames == 0) return;
+        const size_t c = std::min(channels, channelCount_);
+        const size_t n = std::min(frames, frameCount_);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t ch = 0; ch < c; ++ch) {
+                channelPtrs_[ch][i] = interleaved[i * channels + ch];
+            }
+        }
+    }
+
+    void copyToInterleaved(T* interleaved, size_t channels, size_t frames) const noexcept {
+        if (!interleaved || channels == 0 || frames == 0) return;
+        const size_t c = std::min(channels, channelCount_);
+        const size_t n = std::min(frames, frameCount_);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t ch = 0; ch < c; ++ch) {
+                interleaved[i * channels + ch] = channelPtrs_[ch][i];
+            }
+            for (size_t ch = c; ch < channels; ++ch) {
+                interleaved[i * channels + ch] = T{0};
+            }
+        }
+    }
+
+    void applyGain(T gain) noexcept {
+        for (size_t ch = 0; ch < channelCount_; ++ch) {
+            T* dst = channelPtrs_[ch];
+            for (size_t i = 0; i < frameCount_; ++i) {
+                dst[i] *= gain;
+            }
+        }
+    }
+
+    [[nodiscard]] T* channelData(size_t ch) noexcept { return (ch < channelCount_) ? channelPtrs_[ch] : nullptr; }
+    [[nodiscard]] const T* channelData(size_t ch) const noexcept { return (ch < channelCount_) ? channelPtrs_[ch] : nullptr; }
+    [[nodiscard]] T* const* channels() noexcept { return channelPtrs_.data(); }
+    [[nodiscard]] const T* const* channels() const noexcept { return channelPtrs_.data(); }
+    [[nodiscard]] size_t channelCount() const noexcept { return channelCount_; }
+    [[nodiscard]] size_t frameCount() const noexcept { return frameCount_; }
+    [[nodiscard]] bool empty() const noexcept { return channelCount_ == 0 || frameCount_ == 0; }
+
+    [[nodiscard]] PlanarAudioView<T> planarView(size_t numFrames = 0) noexcept {
+        const size_t n = (numFrames == 0 || numFrames > frameCount_) ? frameCount_ : numFrames;
+        return PlanarAudioView<T>{channelPtrs_.data(), channelCount_, n};
+    }
+
+    [[nodiscard]] PlanarAudioView<const T> constPlanarView(size_t numFrames = 0) const noexcept {
+        const size_t n = (numFrames == 0 || numFrames > frameCount_) ? frameCount_ : numFrames;
+        return PlanarAudioView<const T>{channelPtrs_.data(), channelCount_, n};
+    }
+
+private:
+    static constexpr size_t kMaxStaticChannels = 64;
+    AlignedBuffer<T> storage_{};
+    std::array<T*, kMaxStaticChannels> channelPtrs_{};
+    size_t channelCount_ = 0;
+    size_t frameCount_ = 0;
+    size_t stride_ = 0;
+};
+
+/**
+ * Wait-free Single-Producer Single-Consumer (SPSC) Ring Buffer for real-time audio streams.
+ * Strictly zero heap allocations and zero mutexes during push/pop after configure().
+ */
+template <typename T>
+class SpscRingBuffer {
+    static_assert(std::is_trivially_copyable_v<T>, "SpscRingBuffer requires trivially copyable type");
+
+public:
+    SpscRingBuffer() = default;
+    explicit SpscRingBuffer(size_t minCapacity) { configure(minCapacity); }
+
+    bool configure(size_t minCapacity) {
+        if (minCapacity == 0) return false;
+        size_t cap = 2;
+        while (cap < minCapacity + 1) {
+            if (cap > (std::numeric_limits<size_t>::max() >> 1u)) {
+                return false;
+            }
+            cap <<= 1u;
+        }
+        buffer_.resize(cap);
+        mask_ = cap - 1;
+        writePos_.store(0, std::memory_order_relaxed);
+        readPos_.store(0, std::memory_order_relaxed);
+        return true;
+    }
+
+    void reset() noexcept {
+        writePos_.store(0, std::memory_order_relaxed);
+        readPos_.store(0, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] size_t capacity() const noexcept { return (mask_ > 0) ? mask_ : 0; }
+
+    [[nodiscard]] size_t availableToRead() const noexcept {
+        const size_t w = writePos_.load(std::memory_order_acquire);
+        const size_t r = readPos_.load(std::memory_order_relaxed);
+        return (w - r) & mask_;
+    }
+
+    [[nodiscard]] size_t availableToWrite() const noexcept {
+        const size_t w = writePos_.load(std::memory_order_relaxed);
+        const size_t r = readPos_.load(std::memory_order_acquire);
+        return (r - w - 1) & mask_;
+    }
+
+    size_t push(const T* data, size_t count) noexcept {
+        if (!data || count == 0 || mask_ == 0) return 0;
+        const size_t w = writePos_.load(std::memory_order_relaxed);
+        const size_t r = readPos_.load(std::memory_order_acquire);
+        const size_t freeSpace = (r - w - 1) & mask_;
+        const size_t toWrite = std::min(count, freeSpace);
+        if (toWrite == 0) return 0;
+
+        const size_t cap = mask_ + 1;
+        const size_t firstPart = std::min(toWrite, cap - w);
+        std::memcpy(buffer_.data() + w, data, firstPart * sizeof(T));
+        if (toWrite > firstPart) {
+            std::memcpy(buffer_.data(), data + firstPart, (toWrite - firstPart) * sizeof(T));
+        }
+        writePos_.store((w + toWrite) & mask_, std::memory_order_release);
+        return toWrite;
+    }
+
+    size_t pop(T* out, size_t count) noexcept {
+        if (!out || count == 0 || mask_ == 0) return 0;
+        const size_t r = readPos_.load(std::memory_order_relaxed);
+        const size_t w = writePos_.load(std::memory_order_acquire);
+        const size_t avail = (w - r) & mask_;
+        const size_t toRead = std::min(count, avail);
+        if (toRead == 0) return 0;
+
+        const size_t cap = mask_ + 1;
+        const size_t firstPart = std::min(toRead, cap - r);
+        std::memcpy(out, buffer_.data() + r, firstPart * sizeof(T));
+        if (toRead > firstPart) {
+            std::memcpy(out + firstPart, buffer_.data(), (toRead - firstPart) * sizeof(T));
+        }
+        readPos_.store((r + toRead) & mask_, std::memory_order_release);
+        return toRead;
+    }
+
+private:
+    AlignedBuffer<T> buffer_{};
+    size_t mask_ = 0;
+    alignas(64) std::atomic<size_t> writePos_{0};
+    alignas(64) std::atomic<size_t> readPos_{0};
+};
+
+/**
  * Strictly sequentially-consistent lock-free TripleBuffer for passing control-thread
  * snapshots to a real-time audio thread with zero mutex locks and zero ARM64/x86
  * store-load reordering hazards.

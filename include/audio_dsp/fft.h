@@ -19,7 +19,11 @@ namespace audio_dsp {
  * - Supported sizes: powers of two from 32 to 65536.
  */
 template <typename T>
+#if !defined(_MSC_VER)
+class AUDIO_DSP_API FftEngine {
+#else
 class FftEngine {
+#endif
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
                   "FftEngine supports float or double");
 
@@ -85,8 +89,8 @@ private:
     void complexTransformImpl(
         size_t n,
         const std::vector<size_t>& bitRev,
-        const std::vector<T>& twRe,
-        const std::vector<T>& twIm,
+        const std::vector<T>& stageTwRe,
+        const std::vector<T>& stageTwIm,
         T* re,
         T* im,
         bool inverse) const noexcept;
@@ -94,21 +98,21 @@ private:
     size_t n_ = 0;
     size_t half_ = 0;
 
-    // Bit-reversal and twiddle tables for size N and size N/2 (for R2C/C2R)
+    // Bit-reversal and contiguous per-stage twiddle tables for size N and size N/2 (for R2C/C2R)
     std::vector<size_t> bitRevN_;
-    std::vector<T> twiddleNRe_;
-    std::vector<T> twiddleNIm_;
+    std::vector<T> stageTwNRe_;
+    std::vector<T> stageTwNIm_;
 
     std::vector<size_t> bitRevHalf_;
-    std::vector<T> twiddleHalfRe_;
-    std::vector<T> twiddleHalfIm_;
+    std::vector<T> stageTwHalfRe_;
+    std::vector<T> stageTwHalfIm_;
 
     // R2C / C2R unpack twiddles: W_N^k = cos(2*pi*k/N) - j*sin(2*pi*k/N), k = 0..N/2-1
     std::vector<T> r2cCos_;
     std::vector<T> r2cSin_;
 };
 
-#if defined(AUDIO_DSP_SHARED) && !defined(AUDIO_DSP_BUILDING)
+#if defined(_MSC_VER) && defined(AUDIO_DSP_SHARED) && !defined(AUDIO_DSP_BUILDING)
 extern template class AUDIO_DSP_API FftEngine<float>;
 extern template class AUDIO_DSP_API FftEngine<double>;
 #else

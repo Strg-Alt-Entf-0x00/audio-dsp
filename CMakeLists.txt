@@ -42,12 +42,15 @@ if(AUDIO_DSP_ENABLE_THREAD_SANITIZER)
 endif()
 
 set(AUDIO_DSP_HEADERS
+    include/audio_dsp/analysis.h
     include/audio_dsp/audio_dsp.h
+    include/audio_dsp/binaural.h
     include/audio_dsp/biquad_filter.h
     include/audio_dsp/c_api.h
     include/audio_dsp/convolver.h
     include/audio_dsp/core.h
     include/audio_dsp/crossover.h
+    include/audio_dsp/delay_line.h
     include/audio_dsp/dither.h
     include/audio_dsp/dynamics.h
     include/audio_dsp/equalizer.h
@@ -55,31 +58,40 @@ set(AUDIO_DSP_HEADERS
     include/audio_dsp/fft.h
     include/audio_dsp/loudness.h
     include/audio_dsp/mastering_dsp.h
+    include/audio_dsp/nonlinear.h
     include/audio_dsp/pitch_shifter.h
     include/audio_dsp/resampler.h
+    include/audio_dsp/reverb.h
     include/audio_dsp/simd.h
     include/audio_dsp/spatial.h
+    include/audio_dsp/spatial_3d.h
     include/audio_dsp/spectrum_analyzer.h
     include/audio_dsp/stft.h
     include/audio_dsp/time_stretcher.h
 )
 
 set(AUDIO_DSP_SOURCES
+    src/analysis.cpp
+    src/binaural.cpp
     src/biquad_filter.cpp
     src/c_api.cpp
     src/convolver.cpp
     src/crossover.cpp
+    src/delay_line.cpp
     src/dither.cpp
     src/dynamics.cpp
     src/equalizer.cpp
     src/fft.cpp
     src/loudness.cpp
     src/mastering_dsp.cpp
+    src/nonlinear.cpp
     src/pitch_shifter.cpp
     src/resampler.cpp
+    src/reverb.cpp
     src/simd.cpp
     src/simd_avx2.cpp
     src/spatial.cpp
+    src/spatial_3d.cpp
     src/spectrum_analyzer.cpp
     src/stft.cpp
     src/time_stretcher.cpp

@@ -1,8 +1,10 @@
 #include <audio_dsp/fft.h>
+#include <audio_dsp/simd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <type_traits>
 
 namespace audio_dsp {
 
@@ -16,8 +18,8 @@ template <typename T>
 void buildPlanTables(
     size_t n,
     std::vector<size_t>& bitRev,
-    std::vector<T>& twRe,
-    std::vector<T>& twIm) {
+    std::vector<T>& stageTwRe,
+    std::vector<T>& stageTwIm) {
     bitRev.resize(n);
     size_t bits = 0;
     while ((size_t{1} << bits) < n) {
@@ -33,15 +35,22 @@ void buildPlanTables(
         bitRev[i] = rev;
     }
 
-    // Store W_n^k for k = 0 .. n/2 - 1 computed in 64-bit double for exact phase accuracy.
-    const size_t half = n >> 1u;
-    twRe.resize(half);
-    twIm.resize(half);
-    const double twoPiOverN = 2.0 * std::numbers::pi / static_cast<double>(n);
-    for (size_t k = 0; k < half; ++k) {
-        const double angle = -twoPiOverN * static_cast<double>(k);
-        twRe[k] = static_cast<T>(std::cos(angle));
-        twIm[k] = static_cast<T>(std::sin(angle));
+    // Build contiguous per-stage twiddles for len = 8, 16, ..., n (half = 4, 8, ..., n/2)
+    // Total entries = sum_{half=4}^{n/2} half = n - 4 (for n >= 8)
+    stageTwRe.clear();
+    stageTwIm.clear();
+    if (n >= 8) {
+        stageTwRe.reserve(n - 4);
+        stageTwIm.reserve(n - 4);
+        for (size_t len = 8; len <= n; len <<= 1u) {
+            const size_t half = len >> 1u;
+            const double twoPiOverLen = 2.0 * std::numbers::pi / static_cast<double>(len);
+            for (size_t j = 0; j < half; ++j) {
+                const double angle = -twoPiOverLen * static_cast<double>(j);
+                stageTwRe.push_back(static_cast<T>(std::cos(angle)));
+                stageTwIm.push_back(static_cast<T>(std::sin(angle)));
+            }
+        }
     }
 }
 
@@ -55,8 +64,8 @@ bool FftEngine<T>::configure(size_t size) {
     n_ = size;
     half_ = size >> 1u;
 
-    buildPlanTables<T>(n_, bitRevN_, twiddleNRe_, twiddleNIm_);
-    buildPlanTables<T>(half_, bitRevHalf_, twiddleHalfRe_, twiddleHalfIm_);
+    buildPlanTables<T>(n_, bitRevN_, stageTwNRe_, stageTwNIm_);
+    buildPlanTables<T>(half_, bitRevHalf_, stageTwHalfRe_, stageTwHalfIm_);
 
     r2cCos_.resize(half_);
     r2cSin_.resize(half_);
@@ -73,8 +82,8 @@ template <typename T>
 void FftEngine<T>::complexTransformImpl(
     size_t n,
     const std::vector<size_t>& bitRev,
-    const std::vector<T>& twRe,
-    const std::vector<T>& twIm,
+    const std::vector<T>& stageTwRe,
+    const std::vector<T>& stageTwIm,
     T* AUDIO_DSP_RESTRICT re,
     T* AUDIO_DSP_RESTRICT im,
     bool inverse) const noexcept {
@@ -106,7 +115,6 @@ void FftEngine<T>::complexTransformImpl(
     // Stage 2: len = 4 (twiddles are only 1 and +/-j)
     if (n >= 4) {
         for (size_t i = 0; i < n; i += 4) {
-            // j = 0 (W = 1)
             {
                 const T ur = re[i];
                 const T ui = im[i];
@@ -117,13 +125,11 @@ void FftEngine<T>::complexTransformImpl(
                 re[i + 2] = ur - vr;
                 im[i + 2] = ui - vi;
             }
-            // j = 1 (W = -j for forward, +j for inverse)
             {
                 const T ur = re[i + 1];
                 const T ui = im[i + 1];
                 const T vr = re[i + 3];
                 const T vi = im[i + 3];
-                // t = v * (-j * sign) = (vi * sign) + j * (-vr * sign)
                 const T tr = vi * sign;
                 const T ti = -vr * sign;
                 re[i + 1] = ur + tr;
@@ -134,29 +140,36 @@ void FftEngine<T>::complexTransformImpl(
         }
     }
 
-    // Remaining stages: len = 8, 16, ..., n using exact precomputed twiddle stride
+    // Remaining stages: len = 8, 16, ..., n using contiguous SIMD-vectorized twiddle tables
+    size_t twOffset = 0;
     for (size_t len = 8; len <= n; len <<= 1u) {
         const size_t half = len >> 1u;
-        const size_t twStep = n / len;
-        for (size_t i = 0; i < n; i += len) {
-            size_t twIdx = 0;
-            for (size_t j = 0; j < half; ++j) {
-                const T wr = twRe[twIdx];
-                const T wi = twIm[twIdx] * sign;
-                twIdx += twStep;
+        const T* wRe = stageTwRe.data() + twOffset;
+        const T* wIm = stageTwIm.data() + twOffset;
+        twOffset += half;
 
-                const size_t u = i + j;
-                const size_t v = u + half;
-
-                const T vr = re[v];
-                const T vi = im[v];
-                const T tr = vr * wr - vi * wi;
-                const T ti = vr * wi + vi * wr;
-
-                re[v] = re[u] - tr;
-                im[v] = im[u] - ti;
-                re[u] += tr;
-                im[u] += ti;
+        if constexpr (std::is_same_v<T, float>) {
+            simd::fftButterflyStage(re, im, n, half, wRe, wIm, sign);
+        } else {
+            for (size_t i = 0; i < n; i += len) {
+                T* uRe = re + i;
+                T* uIm = im + i;
+                T* vRe = uRe + half;
+                T* vIm = uIm + half;
+                for (size_t j = 0; j < half; ++j) {
+                    const T wr = wRe[j];
+                    const T wi = wIm[j] * sign;
+                    const T vr = vRe[j];
+                    const T vi = vIm[j];
+                    const T tr = vr * wr - vi * wi;
+                    const T ti = vr * wi + vi * wr;
+                    const T ur = uRe[j];
+                    const T ui = uIm[j];
+                    uRe[j] = ur + tr;
+                    uIm[j] = ui + ti;
+                    vRe[j] = ur - tr;
+                    vIm[j] = ui - ti;
+                }
             }
         }
     }
@@ -173,7 +186,7 @@ void FftEngine<T>::complexTransformImpl(
 template <typename T>
 void FftEngine<T>::complexTransform(T* re, T* im, bool inverse) const noexcept {
     if (!isConfigured()) return;
-    complexTransformImpl(n_, bitRevN_, twiddleNRe_, twiddleNIm_, re, im, inverse);
+    complexTransformImpl(n_, bitRevN_, stageTwNRe_, stageTwNIm_, re, im, inverse);
 }
 
 template <typename T>
@@ -193,7 +206,7 @@ void FftEngine<T>::forwardReal(
         workIm[i] = timeInput[2 * i + 1];
     }
 
-    complexTransformImpl(m, bitRevHalf_, twiddleHalfRe_, twiddleHalfIm_, workRe, workIm, false);
+    complexTransformImpl(m, bitRevHalf_, stageTwHalfRe_, stageTwHalfIm_, workRe, workIm, false);
 
     // DC (k=0) and Nyquist (k=N/2)
     outRe[0] = workRe[0] + workIm[0];
@@ -264,7 +277,7 @@ void FftEngine<T>::inverseReal(
         workIm[k] = ei + or_;
     }
 
-    complexTransformImpl(m, bitRevHalf_, twiddleHalfRe_, twiddleHalfIm_, workRe, workIm, true);
+    complexTransformImpl(m, bitRevHalf_, stageTwHalfRe_, stageTwHalfIm_, workRe, workIm, true);
 
     for (size_t i = 0; i < m; ++i) {
         timeOutput[2 * i] = workRe[i];
@@ -272,7 +285,12 @@ void FftEngine<T>::inverseReal(
     }
 }
 
+#if defined(_MSC_VER)
 template class AUDIO_DSP_API FftEngine<float>;
 template class AUDIO_DSP_API FftEngine<double>;
+#else
+template class FftEngine<float>;
+template class FftEngine<double>;
+#endif
 
 } // namespace audio_dsp

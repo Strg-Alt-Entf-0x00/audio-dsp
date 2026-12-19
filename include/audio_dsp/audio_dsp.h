@@ -3,6 +3,7 @@
 #include <audio_dsp/export.h>
 #include <audio_dsp/core.h>
 #include <audio_dsp/simd.h>
+#include <audio_dsp/delay_line.h>
 #include <audio_dsp/fft.h>
 #include <audio_dsp/stft.h>
 #include <audio_dsp/biquad_filter.h>
@@ -12,9 +13,14 @@
 #include <audio_dsp/equalizer.h>
 #include <audio_dsp/mastering_dsp.h>
 #include <audio_dsp/dynamics.h>
+#include <audio_dsp/nonlinear.h>
 #include <audio_dsp/loudness.h>
 #include <audio_dsp/dither.h>
 #include <audio_dsp/spatial.h>
+#include <audio_dsp/spatial_3d.h>
+#include <audio_dsp/binaural.h>
+#include <audio_dsp/reverb.h>
+#include <audio_dsp/analysis.h>
 #include <audio_dsp/spectrum_analyzer.h>
 #include <audio_dsp/time_stretcher.h>
 #include <audio_dsp/pitch_shifter.h>

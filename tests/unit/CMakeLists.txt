@@ -46,12 +46,25 @@ else()
 endif()
 add_test(NAME audio-dsp-c-api-tests COMMAND audio-dsp-c-api-tests)
 
+add_executable(audio-dsp-v03-spatial-tests
+    test_v03_and_spatial.cpp
+)
+target_link_libraries(audio-dsp-v03-spatial-tests PRIVATE AudioDSP::audio-dsp)
+target_include_directories(audio-dsp-v03-spatial-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(MSVC)
+    target_compile_options(audio-dsp-v03-spatial-tests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8)
+else()
+    target_compile_options(audio-dsp-v03-spatial-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME audio-dsp-v03-spatial-tests COMMAND audio-dsp-v03-spatial-tests)
+
 if(WIN32 AND AUDIO_DSP_BUILD_SHARED)
     foreach(test_target IN ITEMS
         audio-dsp-tests
         audio-dsp-elite-tests
         audio-dsp-fuzz-tests
         audio-dsp-c-api-tests
+        audio-dsp-v03-spatial-tests
     )
         add_custom_command(TARGET ${test_target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different

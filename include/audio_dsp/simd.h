@@ -77,6 +77,25 @@ AUDIO_DSP_API void deinterleaveStereo(
 AUDIO_DSP_API void interleaveStereo(
     const float* left, const float* right, float* interleaved, size_t frameCount) noexcept;
 
+/** Deinterleaves arbitrary N-channel interleaved PCM into planar channel arrays. */
+AUDIO_DSP_API void deinterleave(
+    const float* interleaved, float* const* planarChannels, size_t channelCount, size_t frameCount) noexcept;
+
+/** Interleaves arbitrary N-channel planar PCM into an interleaved buffer. */
+AUDIO_DSP_API void interleave(
+    const float* const* planarChannels, float* interleaved, size_t channelCount, size_t frameCount) noexcept;
+
+/**
+ * Runtime-dispatched SIMD butterfly pass for a single radix-2 FFT stage (`half >= 4`, power of two).
+ * `stageTwRe` and `stageTwIm` must hold `half` contiguous twiddles W_{2*half}^j (j = 0..half-1).
+ * `sign` is +1.0f for forward FFT, -1.0f for inverse FFT.
+ */
+AUDIO_DSP_API void fftButterflyStage(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept;
+
 /** Sanitize buffer in-place: replaces NaN/Inf/subnormals (<1e-24) with 0.0f. */
 AUDIO_DSP_API void sanitizeBuffer(float* data, size_t count) noexcept;
 
@@ -93,6 +112,11 @@ void complexMulAccumulateScalar(
     const float* aRe, const float* aIm,
     const float* bRe, const float* bIm,
     size_t count) noexcept;
+void fftButterflyStageScalar(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept;
 
 #if defined(AUDIO_DSP_ARCH_X86_FAMILY)
 float dotProductAvx2(const float* a, const float* b, size_t count) noexcept;
@@ -106,6 +130,11 @@ void complexMulAccumulateAvx2(
     const float* aRe, const float* aIm,
     const float* bRe, const float* bIm,
     size_t count) noexcept;
+void fftButterflyStageAvx2(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept;
 #endif
 } // namespace detail
 

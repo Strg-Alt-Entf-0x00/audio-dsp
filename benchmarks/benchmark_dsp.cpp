@@ -86,7 +86,7 @@ int main() {
     std::cout << "  -> SIMD dotProduct speedup: " << std::fixed << std::setprecision(2)
               << (rDotActive.mSamplesPerSec / std::max(rDotScalar.mSamplesPerSec, 1e-6)) << "x\n\n";
 
-    // 2. FFT 2048 float R2C + C2R
+    // 2. FFT 2048 float R2C + C2R: Scalar vs Active SIMD
     FftFloat fft2048;
     fft2048.configure(2048);
     FftFloat::Workspace ws2048;
@@ -94,10 +94,23 @@ int main() {
     std::vector<float> fftTime(2048);
     std::vector<float> fftRe(1025), fftIm(1025);
     std::copy_n(vecA.begin(), 2048, fftTime.begin());
-    printResult(runBench("FFT R2C+C2R float (N=2048)", 2048, 1, 2000, [&] {
+
+    simd::setForcedSimdLevel(simd::SimdLevel::Scalar);
+    const auto rFftScalar = runBench("FFT R2C+C2R float Scalar (N=2048)", 2048, 1, 2000, [&] {
         fft2048.forwardReal(fftTime.data(), fftRe.data(), fftIm.data(), ws2048);
         fft2048.inverseReal(fftRe.data(), fftIm.data(), fftTime.data(), ws2048);
-    }));
+    });
+    simd::resetForcedSimdLevel();
+    const auto rFftActive = runBench(
+        std::string("FFT R2C+C2R float ") + simd::simdLevelName(simd::activeSimdLevel()) + " (N=2048)",
+        2048, 1, 2000, [&] {
+            fft2048.forwardReal(fftTime.data(), fftRe.data(), fftIm.data(), ws2048);
+            fft2048.inverseReal(fftRe.data(), fftIm.data(), fftTime.data(), ws2048);
+        });
+    printResult(rFftScalar);
+    printResult(rFftActive);
+    std::cout << "  -> SIMD FFT speedup: " << std::fixed << std::setprecision(2)
+              << (rFftActive.mSamplesPerSec / std::max(rFftScalar.mSamplesPerSec, 1e-6)) << "x\n\n";
 
     // 3. Equalizer 10-band (ZeroLatencyMatched)
     Equalizer eq;
@@ -189,6 +202,69 @@ int main() {
     dither.configure(WordLengthConfig{16, DitherMode::HighPassTpdf, NoiseShapingMode::EWeighted, 48000.0, 2, 42ULL});
     printResult(runBench("WordLengthReducer 16-bit E-Weighted", kFrames, 2, 10, [&] {
         dither.processInterleaved(stereoSrc.data(), work.data(), 2, kFrames);
+    }));
+
+    // 11. PartitionedConvolver 65536-tap (1.36s hall IR): Uniform vs Non-Uniform Gardner
+    std::vector<float> longIr(65536, 0.0f);
+    longIr[0] = 1.0f;
+    for (std::size_t i = 1; i < longIr.size(); ++i) {
+        longIr[i] = 0.0005f * std::exp(-static_cast<float>(i) / 14000.0f);
+    }
+    PartitionedConvolver convUniform64k, convGardner64k;
+    convUniform64k.loadImpulseResponse(longIr.data(), longIr.size(), 2, 256, ConvolutionMode::Uniform);
+    convGardner64k.loadImpulseResponse(longIr.data(), longIr.size(), 2, 256, ConvolutionMode::NonUniform);
+    printResult(runBench("Convolver 65k IR Uniform (256-blk)", kFrames, 2, 3, [&] {
+        work = stereoSrc;
+        convUniform64k.processInterleavedStereo(work.data(), kFrames);
+    }));
+    printResult(runBench("Convolver 65k IR Gardner NonUniform", kFrames, 2, 3, [&] {
+        work = stereoSrc;
+        convGardner64k.processInterleavedStereo(work.data(), kFrames);
+    }));
+
+    // 12. Waveshaper ADAA2 + 2x Oversampling (Stereo)
+    Waveshaper ws;
+    WaveshaperConfig wcfg{};
+    wcfg.sampleRateHz = 48000.0;
+    wcfg.channels = 2;
+    wcfg.curve = NonlinearCurve::Tanh;
+    wcfg.antialias = AntialiasMode::Adaa2;
+    wcfg.oversamplingFactor = 2;
+    wcfg.driveDb = 12.0;
+    ws.configure(wcfg);
+    printResult(runBench("Waveshaper Tanh ADAA2 + 2x OS", kFrames, 2, 5, [&] {
+        work = stereoSrc;
+        ws.processInterleaved(work.data(), kFrames);
+    }));
+
+    // 13. AmbisonicRotator HOA Order 3 (16 channels planar)
+    AmbisonicRotator hoaRot;
+    hoaRot.configure(3, AmbisonicNorm::SN3D);
+    hoaRot.setYawPitchRoll(0.5, 0.2, -0.3);
+    AudioBuffer<float> hoaBuf;
+    hoaBuf.resize(ChannelLayout::AmbisonicHoa3, kFrames);
+    printResult(runBench("AmbisonicRotator HOA Order 3 (16ch)", kFrames, 16, 5, [&] {
+        hoaRot.processPlanar(hoaBuf.planarView());
+    }));
+
+    // 14. BinauralRenderer (128-tap analytical HRTF + ITD)
+    BinauralRenderer bin;
+    bin.configureDefault(48000.0, 128);
+    bin.setSourceDirection(0.8, 0.2);
+    std::vector<float> monoIn(kFrames), binL(kFrames), binR(kFrames);
+    for (std::size_t i = 0; i < kFrames; ++i) monoIn[i] = stereoSrc[2 * i];
+    printResult(runBench("BinauralRenderer HRTF (128-tap)", kFrames, 2, 10, [&] {
+        bin.processMonoToStereo(monoIn.data(), binL.data(), binR.data(), kFrames);
+    }));
+
+    // 15. 16-Channel Hadamard FDN Reverb (Stereo)
+    Reverb rev;
+    ReverbConfig rcfg{};
+    rcfg.sampleRateHz = 48000.0;
+    rev.configure(rcfg);
+    printResult(runBench("Reverb 16-ch Hadamard FDN (Stereo)", kFrames, 2, 5, [&] {
+        work = stereoSrc;
+        rev.processInterleavedStereo(work.data(), kFrames);
     }));
 
     return 0;

@@ -42,6 +42,13 @@ void complexMulAccumulateAvx2(
     size_t count) noexcept {
     complexMulAccumulateScalar(accRe, accIm, aRe, aIm, bRe, bIm, count);
 }
+void fftButterflyStageAvx2(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    fftButterflyStageScalar(re, im, n, half, stageTwRe, stageTwIm, sign);
+}
 #else
 
 AUDIO_DSP_AVX2_TARGET
@@ -190,6 +197,53 @@ void complexMulAccumulateAvx2(
     for (; i < count; ++i) {
         accRe[i] += aRe[i] * bRe[i] - aIm[i] * bIm[i];
         accIm[i] += aRe[i] * bIm[i] + aIm[i] * bRe[i];
+    }
+}
+
+AUDIO_DSP_AVX2_TARGET
+void fftButterflyStageAvx2(
+    float* re, float* im,
+    size_t n, size_t half,
+    const float* stageTwRe, const float* stageTwIm,
+    float sign) noexcept {
+    const size_t len = half << 1u;
+    const __m256 vSign = _mm256_set1_ps(sign);
+    for (size_t i = 0; i < n; i += len) {
+        float* uRe = re + i;
+        float* uIm = im + i;
+        float* vRe = uRe + half;
+        float* vIm = uIm + half;
+        size_t j = 0;
+        for (; j + 8 <= half; j += 8) {
+            const __m256 wr = _mm256_loadu_ps(stageTwRe + j);
+            const __m256 wi = _mm256_mul_ps(_mm256_loadu_ps(stageTwIm + j), vSign);
+            const __m256 vr = _mm256_loadu_ps(vRe + j);
+            const __m256 vi = _mm256_loadu_ps(vIm + j);
+            const __m256 ur = _mm256_loadu_ps(uRe + j);
+            const __m256 ui = _mm256_loadu_ps(uIm + j);
+
+            const __m256 tr = _mm256_fmsub_ps(vr, wr, _mm256_mul_ps(vi, wi));
+            const __m256 ti = _mm256_fmadd_ps(vr, wi, _mm256_mul_ps(vi, wr));
+
+            _mm256_storeu_ps(uRe + j, _mm256_add_ps(ur, tr));
+            _mm256_storeu_ps(uIm + j, _mm256_add_ps(ui, ti));
+            _mm256_storeu_ps(vRe + j, _mm256_sub_ps(ur, tr));
+            _mm256_storeu_ps(vIm + j, _mm256_sub_ps(ui, ti));
+        }
+        for (; j < half; ++j) {
+            const float wr = stageTwRe[j];
+            const float wi = stageTwIm[j] * sign;
+            const float vr = vRe[j];
+            const float vi = vIm[j];
+            const float tr = vr * wr - vi * wi;
+            const float ti = vr * wi + vi * wr;
+            const float ur = uRe[j];
+            const float ui = uIm[j];
+            uRe[j] = ur + tr;
+            uIm[j] = ui + ti;
+            vRe[j] = ur - tr;
+            vIm[j] = ui - ti;
+        }
     }
 }
 

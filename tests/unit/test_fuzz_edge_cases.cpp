@@ -344,6 +344,149 @@ void testConcurrentThreadSafety() {
     consumer.join();
 }
 
+void fuzzNewModulesAndSpatial3D(FastRng& rng) {
+    FractionalDelayLine dl;
+    CHECK(dl.prepare(256, DelayInterpolation::Lagrange3));
+    MultitapDelay mt;
+    CHECK(mt.prepare(48000.0, 200.0));
+    LevelMeter lm;
+    CHECK(lm.configure(48000.0, 6));
+    HilbertTransform hilb;
+    SpectralFeatureExtractor sfe;
+    CHECK(sfe.configure(48000.0, 512));
+    TransferFunctionAnalyzer tfa;
+    CHECK(tfa.configure(48000.0, 512));
+    Waveshaper ws;
+    TransientShaper tsh;
+    tsh.setSampleRate(48000.0);
+    SpatialSourceProcessor ssp;
+    CHECK(ssp.prepare(48000.0, 100.0));
+    AmbisonicRotator rot;
+    CHECK(rot.configure(3, AmbisonicNorm::SN3D));
+    SpeakerPanner panner;
+    CHECK(panner.configure(ChannelLayout::Atmos714, PanningAlgorithm::Vbap));
+    CHECK(panner.configureAmbisonicDecoder(3, AmbisonicNorm::SN3D, true));
+    BassManager bmgr;
+    CHECK(bmgr.configure(48000.0, ChannelLayout::Surround51, 80.0));
+    BinauralRenderer bin;
+    CHECK(bin.configureDefault(48000.0, 128));
+    Reverb rev;
+    ReverbConfig rcfg{};
+    rcfg.sampleRateHz = 48000.0;
+    CHECK(rev.configure(rcfg));
+    PartitionedConvolver convNU;
+    std::vector<float> ir(2048);
+    for (float& v : ir) v = rng.adversarialSample();
+    CHECK(convNU.loadImpulseResponse(ir.data(), ir.size(), 2, 128, ConvolutionMode::NonUniform));
+
+    for (int iter = 0; iter < 40; ++iter) {
+        const size_t n = 1 + static_cast<size_t>((iter * 73) % 257);
+        std::vector<float> mono(n), outA(n), outB(n), stereo(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            mono[i] = rng.adversarialSample();
+            stereo[2 * i] = rng.adversarialSample();
+            stereo[2 * i + 1] = rng.adversarialSample();
+        }
+
+        dl.setInterpolation(static_cast<DelayInterpolation>(iter % 5));
+        dl.processBlock(mono.data(), outA.data(), n, rng.uniform(-50.0, 500.0));
+        CHECK(allFinite(outA.data(), n));
+
+        mt.setTap(static_cast<size_t>(iter % 16), DelayTap{rng.uniform(-10.0, 300.0), static_cast<float>(rng.uniform(-2.0, 2.0)), static_cast<float>(rng.uniform(-2.0, 2.0)), true});
+        mt.setFeedback(static_cast<float>(rng.uniform(-2.0, 2.0)));
+        outA = mono;
+        outB = mono;
+        mt.processStereo(outA.data(), outB.data(), n);
+        CHECK(allFinite(outA.data(), n) && allFinite(outB.data(), n));
+
+        WaveshaperConfig wcfg{};
+        wcfg.sampleRateHz = 48000.0;
+        wcfg.channels = 2;
+        wcfg.curve = static_cast<NonlinearCurve>(iter % 6);
+        wcfg.antialias = static_cast<AntialiasMode>(iter % 3);
+        wcfg.oversamplingFactor = (iter % 3 == 0) ? 1 : ((iter % 3 == 1) ? 2 : 4);
+        wcfg.driveDb = rng.uniform(-30.0, 40.0);
+        wcfg.dcBlock = (iter & 1) != 0;
+        CHECK(ws.configure(wcfg));
+        std::vector<float> wsBuf = stereo;
+        ws.processInterleaved(wsBuf.data(), n);
+        CHECK(allFinite(wsBuf.data(), wsBuf.size()));
+
+        TransientShaperParams tsp{};
+        tsp.attackDb = rng.uniform(-24.0, 24.0);
+        tsp.sustainDb = rng.uniform(-24.0, 24.0);
+        tsh.setParams(tsp);
+        std::vector<float> tsBuf = stereo;
+        tsh.processInterleavedStereo(tsBuf.data(), n);
+        CHECK(allFinite(tsBuf.data(), tsBuf.size()));
+
+        std::vector<float> convBuf = stereo;
+        convNU.processInterleavedStereo(convBuf.data(), n);
+        CHECK(allFinite(convBuf.data(), convBuf.size()));
+
+        hilb.computeEnvelope(mono.data(), outA.data(), n);
+        CHECK(allFinite(outA.data(), n));
+        hilb.processFrequencyShift(mono.data(), outB.data(), n, 48000.0, rng.uniform(-10000.0, 10000.0));
+        CHECK(allFinite(outB.data(), n));
+
+        SpatialSourceState ss{};
+        ss.position = {rng.uniform(-50.0, 50.0), rng.uniform(-50.0, 50.0), rng.uniform(-50.0, 50.0)};
+        ss.enableDoppler = (iter & 1) != 0;
+        ListenerState ls{};
+        ls.orientation = Quat::fromYawPitchRoll(rng.uniform(-4.0, 4.0), rng.uniform(-2.0, 2.0), rng.uniform(-2.0, 2.0));
+        outA = mono;
+        ssp.processMono(outA.data(), n, ss, ls);
+        CHECK(allFinite(outA.data(), n));
+
+        bin.setWorldPose(ss.position, ls);
+        bin.processMonoToStereo(mono.data(), outA.data(), outB.data(), n);
+        CHECK(allFinite(outA.data(), n) && allFinite(outB.data(), n));
+
+        rcfg.rt60LowSeconds = rng.uniform(0.01, 30.0);
+        rcfg.rt60HighSeconds = rng.uniform(0.01, 30.0);
+        rcfg.roomSize = rng.uniform(0.1, 4.0);
+        rev.setParams(rcfg);
+        std::vector<float> revBuf = stereo;
+        rev.processInterleavedStereo(revBuf.data(), n);
+        CHECK(allFinite(revBuf.data(), revBuf.size()));
+
+        AudioBuffer<float> hoaBuf;
+        hoaBuf.resize(ChannelLayout::AmbisonicHoa3, n);
+        for (size_t c = 0; c < 16; ++c) {
+            for (size_t i = 0; i < n; ++i) hoaBuf.channelData(c)[i] = rng.adversarialSample();
+        }
+        rot.setRotation(ls.orientation);
+        rot.processPlanar(hoaBuf.planarView());
+        for (size_t c = 0; c < 16; ++c) CHECK(allFinite(hoaBuf.channelData(c), n));
+
+        AudioBuffer<float> spkOut;
+        spkOut.resize(ChannelLayout::Atmos714, n);
+        panner.decodeAmbisonics(hoaBuf.constPlanarView(), spkOut.planarView());
+        for (size_t c = 0; c < 12; ++c) CHECK(allFinite(spkOut.channelData(c), n));
+
+        AudioBuffer<float> surr51;
+        surr51.resize(ChannelLayout::Surround51, n);
+        for (size_t c = 0; c < 6; ++c) {
+            for (size_t i = 0; i < n; ++i) surr51.channelData(c)[i] = rng.adversarialSample();
+        }
+        lm.processPlanar(surr51.constPlanarView());
+        bmgr.processPlanar(surr51.planarView());
+        for (size_t c = 0; c < 6; ++c) CHECK(allFinite(surr51.channelData(c), n));
+    }
+
+    // Spectral analysis / DistortionAnalyzer on adversarial buffers
+    std::vector<float> advFrame(512);
+    for (float& v : advFrame) v = rng.adversarialSample();
+    const auto sf = sfe.analyzeFrame(advFrame.data());
+    CHECK(std::isfinite(sf.spectralCentroidHz) && std::isfinite(sf.spectralFlatness));
+    tfa.accumulateFrame(advFrame.data(), advFrame.data());
+    std::vector<float> mDb(tfa.numBins()), ph(tfa.numBins()), coh(tfa.numBins());
+    tfa.computeResults(mDb.data(), ph.data(), coh.data());
+    CHECK(allFinite(mDb.data(), mDb.size()) && allFinite(coh.data(), coh.size()));
+    const auto dm = DistortionAnalyzer::analyze(advFrame.data(), advFrame.size(), 48000.0);
+    CHECK(std::isfinite(dm.thdDb) && std::isfinite(dm.snrDb));
+}
+
 }  // namespace
 
 int main() {
@@ -352,6 +495,7 @@ int main() {
     fuzzBiquadAndCrossovers(rng);
     fuzzEqualizerLimiterAndDynamics(rng);
     fuzzResamplerConvolverAndTimeStretch(rng);
+    fuzzNewModulesAndSpatial3D(rng);
     testConcurrentThreadSafety();
     return audio_dsp::test::finishSuite("Deterministic Fuzz & Concurrency Suite");
 }

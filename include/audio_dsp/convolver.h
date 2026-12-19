@@ -5,22 +5,30 @@
 #include <audio_dsp/fft.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace audio_dsp {
 
+enum class ConvolutionMode : uint8_t {
+    Uniform = 0,     ///< Uniform Overlap-Save partitions (best for short/medium IRs <= ~16k taps)
+    NonUniform       ///< Gardner escalating power-of-two partitions (best for long hall/BRIR IRs)
+};
+
 /**
- * Clean-room Zero-Latency Partitioned FFT Convolver (mono or multi-channel).
+ * Hard-Real-Time Zero-Latency Partitioned FFT Convolver (1..8 channels).
  *
  * Hybrid architecture:
  * - First `partitionSize` taps execute via SIMD-accelerated direct time-domain FIR
  *   for exact 0-sample algorithmic latency regardless of audio callback block size.
- * - Remaining impulse response taps execute via uniform Overlap-Save partitioned
- *   frequency-domain convolution (R2C FFT + SIMD complex multiply-accumulate).
- * - Zero heap allocations during `processChannel()` / `processInterleavedStereo()`.
+ * - Remaining impulse response taps execute via either Uniform or Non-Uniform Gardner
+ *   escalating-block Overlap-Save FFT partitions (SIMD complex multiply-accumulate).
+ * - Zero heap allocations during `processChannel()`, `processInterleavedStereo()`, or `processPlanar()`.
  */
 class AUDIO_DSP_API PartitionedConvolver {
 public:
+    static constexpr RealtimeSafety kRealtimeSafety = RealtimeSafety::HardRealtime;
+
     PartitionedConvolver() = default;
 
     /**
@@ -31,14 +39,16 @@ public:
         const float* ir,
         size_t irLength,
         size_t channels = 2,
-        size_t partitionSize = 256);
+        size_t partitionSize = 256,
+        ConvolutionMode mode = ConvolutionMode::Uniform);
 
     /**
-     * Loads independent impulse responses per channel (e.g. true stereo L/R room/headphone FIR).
+     * Loads independent impulse responses per channel (e.g. true stereo L/R room/HRIR/BRIR).
      */
     bool loadMultiChannelImpulseResponse(
         const std::vector<std::vector<float>>& channelIrs,
-        size_t partitionSize = 256);
+        size_t partitionSize = 256,
+        ConvolutionMode mode = ConvolutionMode::Uniform);
 
     void reset() noexcept;
 
@@ -48,49 +58,57 @@ public:
     /** Processes interleaved stereo float PCM in-place. */
     void processInterleavedStereo(float* interleavedSamples, size_t frameCount) noexcept;
 
+    /** Processes multi-channel planar float PCM in-place. */
+    void processPlanar(const PlanarAudioView<float>& view) noexcept;
+
     [[nodiscard]] bool isLoaded() const noexcept { return !channelStates_.empty(); }
     [[nodiscard]] size_t channels() const noexcept { return channelStates_.size(); }
     [[nodiscard]] size_t irLength() const noexcept { return irLength_; }
     [[nodiscard]] size_t partitionSize() const noexcept { return blockSize_; }
+    [[nodiscard]] ConvolutionMode mode() const noexcept { return mode_; }
+    [[nodiscard]] size_t stageCount() const noexcept { return stages_.size(); }
 
 private:
-    struct ChannelState {
-        // Reversed head IR for direct SIMD dot product (length = blockSize_)
-        AlignedBuffer<float> headIrRev{};
-        // Double-mirrored circular history for direct head FIR (length = 2 * blockSize_)
-        AlignedBuffer<float> headHist{};
-        size_t headWritePos = 0;
+    struct StagePlan {
+        size_t blockSize = 0;
+        size_t fftSize = 0;
+        size_t numBins = 0;
+        size_t irOffset = 0;
+        size_t numPartitions = 0;
+        FftFloat fft{};
+        FftFloat::Workspace fftWs{};
+        AlignedBuffer<float> fftTimeScratch{};
+        AlignedBuffer<float> accumRe{};
+        AlignedBuffer<float> accumIm{};
+    };
 
-        // Tail IR partitions in frequency domain: numTailPartitions x numBins
+    struct StageChannelState {
         std::vector<AlignedBuffer<float>> irPartRe;
         std::vector<AlignedBuffer<float>> irPartIm;
-
-        // Frequency-domain delay line (FDL) of past input blocks
         std::vector<AlignedBuffer<float>> fdlRe;
         std::vector<AlignedBuffer<float>> fdlIm;
         size_t fdlHead = 0;
 
-        // Overlap-Save time-domain input accumulator (length = 2 * blockSize_)
         AlignedBuffer<float> prevInputBlock{};
         AlignedBuffer<float> curInputBlock{};
         AlignedBuffer<float> tailOutBlock{};
         size_t blockFill = 0;
     };
 
-    void computeTailBlock(ChannelState& st) noexcept;
+    struct ChannelState {
+        AlignedBuffer<float> headIrRev{};
+        AlignedBuffer<float> headHist{};
+        size_t headWritePos = 0;
+        std::vector<StageChannelState> stages;
+    };
+
+    void computeStageBlock(StagePlan& plan, StageChannelState& st) noexcept;
 
     size_t blockSize_ = 256;
-    size_t fftSize_ = 512;
-    size_t numBins_ = 257;
     size_t irLength_ = 0;
-    size_t numTailPartitions_ = 0;
+    ConvolutionMode mode_ = ConvolutionMode::Uniform;
 
-    FftFloat fft_{};
-    FftFloat::Workspace fftWs_{};
-    AlignedBuffer<float> fftTimeScratch_{};
-    AlignedBuffer<float> accumRe_{};
-    AlignedBuffer<float> accumIm_{};
-
+    std::vector<StagePlan> stages_;
     std::vector<ChannelState> channelStates_;
 };
 
