@@ -10,8 +10,8 @@ inline constexpr double kMinPlaybackSpeed = 0.5;
 inline constexpr double kMaxPlaybackSpeed = 2.0;
 
 /**
- * 100% self-owned native C++20 stereo-linked WSOLA (Waveform Similarity
- * Overlap-Add) time-stretcher.
+ * Native C++20 stereo-linked WSOLA (Waveform Similarity Overlap-Add)
+ * time-stretcher.
  *
  * Changes playback speed (0.50x – 2.00x) without intentionally changing pitch.
  *

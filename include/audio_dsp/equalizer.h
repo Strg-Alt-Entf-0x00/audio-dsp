@@ -63,7 +63,7 @@ struct AutoEqProfile {
 };
 
 /**
- * Real-time-safe Mastering Stereo Equalizer:
+ * Stereo equalizer and mastering processor:
  *  - 10-band ISO graphic equalizer + up to 16 Parametric / AutoEq bands
  *  - 64-bit Cytomic Zero-Delay-Feedback State-Variable Filters (click-free modulation)
  *  - Optional elliptic 2x IIR oversampling (extends the usable high-frequency EQ response)
@@ -135,7 +135,7 @@ public:
     static bool findBuiltInPreset(std::string_view name, EqPreset& outPreset);
 
     /**
-     * Clean-room parser for standard AutoEq / Oratory1990 / Equalizer APO `.txt` profiles:
+     * Parser for common AutoEq / Oratory1990 / Equalizer APO `.txt` profile syntax:
      *   Preamp: -6.2 dB
      *   Filter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71
      *   Filter 2: ON PK  Fc 210 Hz Gain -2.4 dB Q 1.40
