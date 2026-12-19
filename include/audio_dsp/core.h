@@ -412,6 +412,10 @@ private:
  * Wait-free Single-Producer Single-Consumer (SPSC) Ring Buffer for real-time audio streams.
  * Strictly zero heap allocations and zero mutexes during push/pop after configure().
  */
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324) // Cache-line padding is intentional for the SPSC indices.
+#endif
 template <typename T>
 class SpscRingBuffer {
     static_assert(std::is_trivially_copyable_v<T>, "SpscRingBuffer requires trivially copyable type");
@@ -497,6 +501,9 @@ private:
     alignas(64) std::atomic<size_t> writePos_{0};
     alignas(64) std::atomic<size_t> readPos_{0};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 /**
  * Strictly sequentially-consistent lock-free TripleBuffer for passing control-thread

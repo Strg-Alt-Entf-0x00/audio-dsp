@@ -17,6 +17,7 @@
 - Preserve precision in SIMD test references and reject overflowing aligned-buffer sizes.
 - Save and restore the prior MSVC ARM64 floating-point denormal mode.
 - Export explicit FFT template instantiations correctly in shared MSVC builds.
+- Keep intentional SPSC cache-line padding compatible with MSVC `/WX` builds.
 
 ### Changed
 
