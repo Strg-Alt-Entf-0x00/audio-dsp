@@ -1,49 +1,73 @@
 #pragma once
 
+#include <audio_dsp/export.h>
+
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 namespace audio_dsp {
 
 /**
- * 64-bit elliptic IIR 2x oversampler (stereo).
+ * 64-bit elliptic IIR 2x oversampler (stereo) with subnormal-safe state.
  *
- * The interpolation and decimation filters have a passband through 0.45 * Fs
- * and a stopband from 0.55 * Fs, with less than 0.001 dB combined passband
- * ripple and 100 dB design stopband attenuation. Processing uses fixed
- * storage and performs no heap allocations.
- *
- * Running the Equalizer filter bank at 2x sample rate reduces Nyquist-frequency
- * cramping on upper bands within the oversampler passband.
+ * Passband through 0.45 * Fs, stopband from 0.55 * Fs, < 0.001 dB combined
+ * passband ripple, and 100 dB design stopband attenuation. Zero heap allocations.
  */
-class EllipticOversampler2x {
+class AUDIO_DSP_API EllipticOversampler2x {
 public:
     EllipticOversampler2x() = default;
 
     void reset() noexcept;
 
-    /** Upsamples one stereo frame (L, R) into two 2x frames (outL0/1, outR0/1). */
+    /** Upsamples one stereo frame (L, R) into two 2x frames (float interface). */
     inline void upsampleFrame(
         float inL, float inR,
         float& outL0, float& outR0,
         float& outL1, float& outR1) noexcept {
-        upL_.upsample(static_cast<double>(inL), outL0, outL1);
-        upR_.upsample(static_cast<double>(inR), outR0, outR1);
+        double l0 = 0.0, l1 = 0.0, r0 = 0.0, r1 = 0.0;
+        upsampleFrameDouble(static_cast<double>(inL), static_cast<double>(inR), l0, r0, l1, r1);
+        outL0 = static_cast<float>(l0);
+        outR0 = static_cast<float>(r0);
+        outL1 = static_cast<float>(l1);
+        outR1 = static_cast<float>(r1);
     }
 
-    /** Downsamples two 2x stereo frames back into one 1x stereo frame. */
+    /** Full 64-bit double stereo upsampling (zero truncation in 64-bit EQ bus). */
+    inline void upsampleFrameDouble(
+        double inL, double inR,
+        double& outL0, double& outR0,
+        double& outL1, double& outR1) noexcept {
+        upL_.upsampleDouble(inL, outL0, outL1);
+        upR_.upsampleDouble(inR, outR0, outR1);
+    }
+
+    /** Downsamples two 2x stereo frames back into one 1x stereo frame (float interface). */
     inline void downsampleFrame(
         float inL0, float inR0,
         float inL1, float inR1,
         float& outL, float& outR) noexcept {
-        outL = static_cast<float>(downL_.downsample(static_cast<double>(inL0), static_cast<double>(inL1)));
-        outR = static_cast<float>(downR_.downsample(static_cast<double>(inR0), static_cast<double>(inR1)));
+        double l = 0.0, r = 0.0;
+        downsampleFrameDouble(
+            static_cast<double>(inL0), static_cast<double>(inR0),
+            static_cast<double>(inL1), static_cast<double>(inR1),
+            l, r);
+        outL = static_cast<float>(l);
+        outR = static_cast<float>(r);
+    }
+
+    /** Full 64-bit double stereo downsampling. */
+    inline void downsampleFrameDouble(
+        double inL0, double inR0,
+        double inL1, double inR1,
+        double& outL, double& outR) noexcept {
+        outL = downL_.downsample(inL0, inL1);
+        outR = downR_.downsample(inR0, inR1);
     }
 
 private:
-    // 12th-order elliptic low-pass SOS, designed for 0.45/0.55 * Fs edges.
     static constexpr std::array<std::array<double, 5>, 6> kSections = {{
         {0.00261390893331847, 0.00502924044622845, 0.00261390893331847,
          -0.6069942010258265, 0.11459577827445172},
@@ -67,8 +91,12 @@ private:
             for (size_t i = 0; i < kSections.size(); ++i) {
                 const auto& c = kSections[i];
                 const double output = c[0] * input + z1[i];
-                z1[i] = c[1] * input - c[3] * output + z2[i];
-                z2[i] = c[2] * input - c[4] * output;
+                double nextZ1 = c[1] * input - c[3] * output + z2[i];
+                double nextZ2 = c[2] * input - c[4] * output;
+                if (std::abs(nextZ1) < 1e-28) nextZ1 = 0.0;
+                if (std::abs(nextZ2) < 1e-28) nextZ2 = 0.0;
+                z1[i] = nextZ1;
+                z2[i] = nextZ2;
                 input = output;
             }
             return input;
@@ -80,9 +108,9 @@ private:
     struct ChannelUp {
         IirState filter{};
 
-        inline void upsample(double x, float& out0, float& out1) noexcept {
-            out0 = static_cast<float>(filter.process(2.0 * x));
-            out1 = static_cast<float>(filter.process(0.0));
+        inline void upsampleDouble(double x, double& out0, double& out1) noexcept {
+            out0 = filter.process(2.0 * x);
+            out1 = filter.process(0.0);
         }
 
         void reset() noexcept { filter.reset(); }
@@ -108,27 +136,36 @@ private:
 
 using PolyphaseHalfband2x = EllipticOversampler2x;
 
+enum class LimiterStyle : uint8_t {
+    /** Low-THD mastering limiter with smooth lookahead attack ramp & dual-stage release. */
+    Transparent = 0,
+    /** Faster transient recovery for drums/modern loudness while controlling bass pumping. */
+    Punchy,
+    /** Conservative broadcast-strict ceiling control (EBU R128 / ITU-R BS.1770). */
+    BroadcastStrict,
+};
+
 /**
- * Real-time-safe Mastering Stereo True-Peak Lookahead Limiter (-0.3 dBTP).
+ * Real-time-safe Mastering Stereo True-Peak Lookahead Limiter (-0.3 dBTP default).
  *
- * - 8x windowed-sinc inter-sample peak detector in the sidechain
- * - Short lookahead (~1.5 ms at standard rates), never shorter than detector
- *   group delay, in fixed storage (zero heap allocations)
- * - Unity gain whenever the signal stays below the configured ceiling
- * - Lookahead attack and a smoothed 60 ms release
- * - Lock-free atomic gain-reduction meter for UI LED telemetry
+ * Upgrades in v0.2:
+ * - SIMD-accelerated 8x 49-tap Kaiser-windowed sinc ISP detector with zero O(N) history shifts
+ * - Smooth lookahead gain-attack ramp (eliminates step-click distortion on transients)
+ * - Program-dependent dual-stage release (fast transient recovery + slow sustain anti-pump)
+ * - Selectable styles (Transparent, Punchy, BroadcastStrict) & configurable release/stereo link
+ * - Fixed storage (zero heap allocations) and lock-free atomic gain-reduction meter
  */
-class TruePeakLimiter {
+class AUDIO_DSP_API TruePeakLimiter {
 public:
-    static constexpr size_t kMaxLookaheadFrames = 576; // Fixed storage for rates up to 384 kHz
+    static constexpr size_t kMaxLookaheadFrames = 576;
     static constexpr size_t kOversamplingFactor = 8;
     static constexpr size_t kTruePeakFilterTaps = 49;
     static constexpr size_t kTruePeakGroupDelayFrames = 24;
+    static constexpr size_t kMaxAttackSmoothFrames = 48;
 
     TruePeakLimiter();
 
     void setSampleRate(double sampleRateHz) noexcept;
-    /** State is reset on the next processing call when the enabled state changes. */
     void setEnabled(bool enabled) noexcept;
     [[nodiscard]] bool isEnabled() const noexcept {
         return (enabledState_.load(std::memory_order_acquire) & 1u) != 0;
@@ -136,6 +173,14 @@ public:
 
     void setCeilingDb(double ceilingDb) noexcept;
     [[nodiscard]] double ceilingDb() const noexcept { return ceilingDb_.load(std::memory_order_acquire); }
+
+    void setStyle(LimiterStyle style) noexcept;
+    [[nodiscard]] LimiterStyle style() const noexcept { return style_.load(std::memory_order_acquire); }
+
+    void setReleaseMs(double releaseMs) noexcept;
+    [[nodiscard]] double releaseMs() const noexcept { return releaseMs_.load(std::memory_order_acquire); }
+
+    [[nodiscard]] size_t latencyFrames() const noexcept { return lookaheadFrames_; }
 
     /** Current gain reduction in dB (<= 0.0, e.g. -2.4 dB when catching peaks). */
     [[nodiscard]] float gainReductionDb() const noexcept { return lastGainReductionDb_.load(std::memory_order_relaxed); }
@@ -145,23 +190,36 @@ public:
     void processInterleavedStereo(float* interleavedSamples, size_t frameCount) noexcept;
 
 private:
-    [[nodiscard]] double estimateTruePeak8x(
-        const std::array<double, kTruePeakFilterTaps>& history) const noexcept;
+    [[nodiscard]] double estimateTruePeak8x(const double* contiguousHistory) const noexcept;
+    void updateTimeConstants(double sampleRateHz) noexcept;
 
-    // Low bit stores enabled; upper bits count state transitions atomically.
     std::atomic<uint64_t> enabledState_{1};
     std::atomic<double> ceilingDb_{-0.3};
+    std::atomic<double> releaseMs_{60.0};
+    std::atomic<LimiterStyle> style_{LimiterStyle::Transparent};
     std::atomic<float> lastGainReductionDb_{0.0f};
 
-    size_t lookaheadFrames_ = 64;
-    double releaseCoeff_ = 0.001;
-    double currentGain_ = 1.0;
+    double sampleRateHz_ = 48000.0;
+    size_t lookaheadFrames_ = 72;
+    size_t attackSmoothLen_ = 16;
+    double fastReleaseCoeff_ = 0.001;
+    double slowReleaseCoeff_ = 0.0002;
+    double fastGain_ = 1.0;
+    double slowGain_ = 1.0;
 
+    // 8x polyphase Kaiser-sinc coefficients (phase 0 is identity center tap; phases 1..7 are SIMD dot products)
     std::array<std::array<double, kTruePeakFilterTaps>, kOversamplingFactor> truePeakCoefficients_{};
-    std::array<double, kTruePeakFilterTaps> histL_{};
-    std::array<double, kTruePeakFilterTaps> histR_{};
+    // Double-mirrored circular history buffers (eliminates O(N) per-sample shifts)
+    std::array<double, kTruePeakFilterTaps * 2> histL_{};
+    std::array<double, kTruePeakFilterTaps * 2> histR_{};
+    size_t histPos_ = 0;
 
-    // Fixed circular delay and monotonic maximum queue (zero heap allocation).
+    // Smooth lookahead gain-attack FIR ring buffer
+    std::array<double, kMaxAttackSmoothFrames> gainSmoothRing_{};
+    double gainSmoothSum_ = 1.0;
+    size_t gainSmoothPos_ = 0;
+
+    // Fixed circular audio delay & O(1) monotonic maximum queue
     std::array<float, kMaxLookaheadFrames> delayL_{};
     std::array<float, kMaxLookaheadFrames> delayR_{};
     std::array<uint64_t, kMaxLookaheadFrames> peakIndices_{};

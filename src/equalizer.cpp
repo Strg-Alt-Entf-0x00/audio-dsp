@@ -1,9 +1,13 @@
 #include <audio_dsp/equalizer.h>
+#include <audio_dsp/core.h>
+#include <audio_dsp/fft.h>
+#include <audio_dsp/stft.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <locale>
+#include <numbers>
 #include <sstream>
 #include <stdexcept>
 
@@ -48,6 +52,8 @@ const char* biquadTypeToAutoEqCode(BiquadType t) noexcept {
         case BiquadType::HighPass:  return "HPQ";
         case BiquadType::Notch:     return "NO";
         case BiquadType::BandPass:  return "BP";
+        case BiquadType::AllPass:   return "AP";
+        case BiquadType::TiltShelf: return "TILT";
         case BiquadType::Peaking:
         case BiquadType::Bypass:
         default:                    return "PK";
@@ -132,7 +138,25 @@ void Equalizer::setPreampDb(float preampDb) noexcept {
 
 void Equalizer::setOversampling2x(bool enabled) noexcept {
     oversampling2x_.store(enabled, std::memory_order_release);
+    const EqPhaseMode cur = phaseMode_.load(std::memory_order_acquire);
+    if (enabled && cur == EqPhaseMode::ZeroLatencyZdf) {
+        phaseMode_.store(EqPhaseMode::NaturalPhase2x, std::memory_order_release);
+    } else if (!enabled && cur == EqPhaseMode::NaturalPhase2x) {
+        phaseMode_.store(EqPhaseMode::ZeroLatencyZdf, std::memory_order_release);
+    }
     recomputeAutoGain();
+    version_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void Equalizer::setPhaseMode(EqPhaseMode mode) noexcept {
+    phaseMode_.store(mode, std::memory_order_release);
+    oversampling2x_.store(mode == EqPhaseMode::NaturalPhase2x, std::memory_order_release);
+    recomputeAutoGain();
+    version_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void Equalizer::setChannelRouting(EqChannelRouting routing) noexcept {
+    channelRouting_.store(routing, std::memory_order_release);
     version_.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -163,7 +187,8 @@ void Equalizer::setParametricProfile(const AutoEqProfile& profile) {
         peqName_ = profile.name;
         peqBandCount_.store(dst.count, std::memory_order_release);
         peqEnabled_.store(dst.count > 0, std::memory_order_release);
-        activePeqSlot_.store(nextSlot, std::memory_order_release);
+        // Sequential consistency prevents store-load reordering with audioReadPeqSlot_ on ARM64/x86
+        activePeqSlot_.store(nextSlot, std::memory_order_seq_cst);
     }
     recomputeAutoGain();
     version_.fetch_add(1, std::memory_order_acq_rel);
@@ -177,7 +202,7 @@ void Equalizer::clearParametricProfile() {
         peqName_.clear();
         peqBandCount_.store(0, std::memory_order_release);
         peqEnabled_.store(false, std::memory_order_release);
-        activePeqSlot_.store(nextSlot, std::memory_order_release);
+        activePeqSlot_.store(nextSlot, std::memory_order_seq_cst);
     }
     recomputeAutoGain();
     version_.fetch_add(1, std::memory_order_acq_rel);
@@ -207,14 +232,19 @@ void Equalizer::resetState() noexcept {
     for (size_t i = 0; i < kMaxParametricBands; ++i) {
         peqLeftFilters_[i].reset();
         peqRightFilters_[i].reset();
+        dynamicStates_[i].detectorFilter.reset();
+        dynamicStates_[i].envelope = 0.0;
+        dynamicStates_[i].currentDynGainDb = 0.0;
+        dynamicStates_[i].updateCounter = 0;
     }
     oversampler_.reset();
+    linearPhaseConvolver_.reset();
     limiter_.reset();
 }
 
 int Equalizer::writablePeqSlotLocked() const {
-    const int activeSlot = activePeqSlot_.load(std::memory_order_relaxed);
-    const int audioSlot = audioReadPeqSlot_.load(std::memory_order_acquire);
+    const int activeSlot = activePeqSlot_.load(std::memory_order_seq_cst);
+    const int audioSlot = audioReadPeqSlot_.load(std::memory_order_seq_cst);
     for (int i = 0; i < static_cast<int>(peqSlots_.size()); ++i) {
         if (i != activeSlot && i != audioSlot) {
             return i;
@@ -225,9 +255,10 @@ int Equalizer::writablePeqSlotLocked() const {
 
 Equalizer::PeqSnapshot Equalizer::snapshotForAudio() noexcept {
     for (;;) {
-        const int slot = activePeqSlot_.load(std::memory_order_acquire);
-        audioReadPeqSlot_.store(slot, std::memory_order_release);
-        if (slot != activePeqSlot_.load(std::memory_order_acquire)) {
+        const int slot = activePeqSlot_.load(std::memory_order_seq_cst);
+        // Dekker-style seq_cst store-then-load guarantees no ARM64/x86 store-load reordering
+        audioReadPeqSlot_.store(slot, std::memory_order_seq_cst);
+        if (slot != activePeqSlot_.load(std::memory_order_seq_cst)) {
             audioReadPeqSlot_.store(-1, std::memory_order_release);
             continue;
         }
@@ -250,13 +281,18 @@ void Equalizer::recomputeAutoGain() noexcept {
     }
 
     const double baseSr = sampleRateHz_.load(std::memory_order_acquire);
-    const bool use2x = oversampling2x_.load(std::memory_order_acquire) && baseSr < 88200.0;
+    const EqPhaseMode mode = phaseMode_.load(std::memory_order_acquire);
+    const bool use2x = (oversampling2x_.load(std::memory_order_acquire) || mode == EqPhaseMode::NaturalPhase2x)
+                       && baseSr < 88200.0 && mode != EqPhaseMode::LinearPhaseFir;
     const double effSr = use2x ? baseSr * 2.0 : baseSr;
+    const FilterTopology topo = (mode == EqPhaseMode::ZeroLatencyMatched)
+        ? FilterTopology::MatchedAnalog : FilterTopology::ZdfSvf;
 
     std::array<BiquadFilter, kEqBandCount> gFilters{};
     for (size_t i = 0; i < kEqBandCount; ++i) {
         const double gain = static_cast<double>(targetGains_[i].load(std::memory_order_acquire));
-        gFilters[i].configure(kEqBandSpecs[i].filterType, effSr, kEqBandSpecs[i].frequencyHz, kEqBandSpecs[i].q, gain, true);
+        gFilters[i].configure(
+            kEqBandSpecs[i].filterType, effSr, kEqBandSpecs[i].frequencyHz, kEqBandSpecs[i].q, gain, true, topo);
     }
 
     const bool peqOn = peqEnabled_.load(std::memory_order_acquire);
@@ -266,7 +302,7 @@ void Equalizer::recomputeAutoGain() noexcept {
     for (size_t i = 0; i < pCount; ++i) {
         const auto& b = peqSnap.bands[i];
         if (b.enabled) {
-            pFilters[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, true);
+            pFilters[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, true, topo);
         }
     }
 
@@ -335,6 +371,67 @@ void Equalizer::recomputeAutoGain() noexcept {
     autoGainCompDb_.store(compDb, std::memory_order_release);
 }
 
+void Equalizer::rebuildLinearPhaseIr(
+    double sr, const PeqSnapshot& peqSnap, bool peqOn, double totalLinearGain) {
+    // Synthesize exact zero-phase (linear-phase) FIR kernel via frequency-sampling + Kaiser window
+    constexpr size_t kFftLen = kLinearPhaseFirLength * 2; // 2048-pt FFT -> 1024-tap symmetric FIR
+    constexpr size_t kBins = kFftLen / 2 + 1;
+
+    std::array<BiquadFilter, kEqBandCount> gFilters{};
+    for (size_t i = 0; i < kEqBandCount; ++i) {
+        const double gain = static_cast<double>(targetGains_[i].load(std::memory_order_acquire));
+        gFilters[i].configure(
+            kEqBandSpecs[i].filterType, sr, kEqBandSpecs[i].frequencyHz, kEqBandSpecs[i].q, gain, true,
+            FilterTopology::MatchedAnalog);
+    }
+    std::array<BiquadFilter, kMaxParametricBands> pFilters{};
+    const size_t pCount = peqOn ? peqSnap.count : 0;
+    for (size_t i = 0; i < pCount; ++i) {
+        const auto& b = peqSnap.bands[i];
+        if (b.enabled) {
+            pFilters[i].configure(b.type, sr, b.frequencyHz, b.q, b.gainDb, true, FilterTopology::MatchedAnalog);
+        }
+    }
+
+    FftDouble fft(kFftLen);
+    FftDouble::Workspace ws;
+    ws.prepare(kFftLen);
+    std::vector<double> specRe(kBins, 0.0);
+    std::vector<double> specIm(kBins, 0.0);
+    std::vector<double> irFull(kFftLen, 0.0);
+
+    for (size_t k = 0; k < kBins; ++k) {
+        const double freq = (k == 0) ? 1.0
+                          : (k == kBins - 1) ? (sr * 0.499)
+                          : (sr * static_cast<double>(k) / static_cast<double>(kFftLen));
+        double db = 0.0;
+        for (size_t i = 0; i < kEqBandCount; ++i) {
+            db += gFilters[i].magnitudeDbAt(freq, sr);
+        }
+        for (size_t i = 0; i < pCount; ++i) {
+            db += pFilters[i].magnitudeDbAt(freq, sr);
+        }
+        // Pure real spectrum => zero-phase impulse response centered at index 0
+        specRe[k] = totalLinearGain * math::dbToLinear(db);
+        specIm[k] = 0.0;
+    }
+
+    fft.inverseReal(specRe.data(), specIm.data(), irFull.data(), ws);
+
+    // Circular shift by kLinearPhaseFirLength/2 and apply Kaiser window (beta = 7.5 => ~75 dB sidelobes)
+    constexpr size_t kHalf = kLinearPhaseFirLength / 2;
+    std::vector<float> window(kLinearPhaseFirLength);
+    generateWindow(WindowType::Kaiser, window.data(), kLinearPhaseFirLength, false, 7.5);
+
+    std::vector<float> fir(kLinearPhaseFirLength, 0.0f);
+    for (size_t i = 0; i < kLinearPhaseFirLength; ++i) {
+        const size_t srcIdx = (i + kFftLen - kHalf) % kFftLen;
+        fir[i] = static_cast<float>(irFull[srcIdx]) * window[i];
+    }
+
+    linearPhaseConvolver_.loadImpulseResponse(fir.data(), fir.size(), 2, 256);
+}
+
 void Equalizer::syncFiltersIfDirty() noexcept {
     const uint64_t currentVersion = version_.load(std::memory_order_acquire);
     if (currentVersion == appliedVersion_) {
@@ -343,14 +440,23 @@ void Equalizer::syncFiltersIfDirty() noexcept {
 
     const double sr = sampleRateHz_.load(std::memory_order_acquire);
     const bool srChanged = std::abs(sr - appliedSampleRate_) > 0.5;
-    const bool want2x = oversampling2x_.load(std::memory_order_acquire) && sr < 88200.0;
+    const EqPhaseMode mode = phaseMode_.load(std::memory_order_acquire);
+    const EqChannelRouting routing = channelRouting_.load(std::memory_order_acquire);
+    const bool want2x = (oversampling2x_.load(std::memory_order_acquire) || mode == EqPhaseMode::NaturalPhase2x)
+                        && sr < 88200.0 && mode != EqPhaseMode::LinearPhaseFir;
+    const bool modeChanged = (mode != appliedPhaseMode_);
     const bool osChanged = (want2x != appliedOversampling_);
-    const bool hardReset = srChanged || osChanged || (appliedVersion_ == 0);
+    const bool hardReset = srChanged || osChanged || modeChanged || (appliedVersion_ == 0);
 
     appliedSampleRate_ = sr;
     appliedOversampling_ = want2x;
+    appliedPhaseMode_ = mode;
+    appliedRouting_ = routing;
 
     const double effSr = want2x ? (sr * 2.0) : sr;
+    const FilterTopology topo = (mode == EqPhaseMode::ZeroLatencyMatched)
+        ? FilterTopology::MatchedAnalog : FilterTopology::ZdfSvf;
+
     gainSmoothAlpha_ = 1.0 - std::exp(-1.0 / std::max(1.0, 0.005 * sr));
 
     if (srChanged) {
@@ -374,11 +480,17 @@ void Equalizer::syncFiltersIfDirty() noexcept {
         smoothedLinearGain_ = targetLinearGain_;
     }
 
+    if (mode == EqPhaseMode::LinearPhaseFir) {
+        rebuildLinearPhaseIr(sr, peqSnap, peqOn, targetLinearGain_);
+        appliedVersion_ = currentVersion;
+        return;
+    }
+
     for (size_t i = 0; i < kEqBandCount; ++i) {
         const double gain = static_cast<double>(targetGains_[i].load(std::memory_order_acquire));
         const auto& spec = kEqBandSpecs[i];
-        leftFilters_[i].configure(spec.filterType, effSr, spec.frequencyHz, spec.q, gain, hardReset);
-        rightFilters_[i].configure(spec.filterType, effSr, spec.frequencyHz, spec.q, gain, hardReset);
+        leftFilters_[i].configure(spec.filterType, effSr, spec.frequencyHz, spec.q, gain, hardReset, topo);
+        rightFilters_[i].configure(spec.filterType, effSr, spec.frequencyHz, spec.q, gain, hardReset, topo);
         if (hardReset) {
             leftFilters_[i].reset();
             rightFilters_[i].reset();
@@ -387,14 +499,32 @@ void Equalizer::syncFiltersIfDirty() noexcept {
 
     appliedPeqEnabled_ = peqOn;
     appliedPeqCount_ = peqOn ? peqSnap.count : 0;
+    hasAnyDynamicBand_ = false;
     for (size_t i = 0; i < kMaxParametricBands; ++i) {
+        appliedPeqBands_[i] = (peqOn && i < peqSnap.count) ? peqSnap.bands[i] : ParametricBand{};
         if (peqOn && i < peqSnap.count && peqSnap.bands[i].enabled) {
             const auto& b = peqSnap.bands[i];
-            peqLeftFilters_[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, hardReset);
-            peqRightFilters_[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, hardReset);
+            const FilterTopology bandTopo = b.dynamic.enabled ? FilterTopology::ZdfSvf : topo;
+            peqLeftFilters_[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, hardReset, bandTopo);
+            peqRightFilters_[i].configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, hardReset, bandTopo);
+            if (b.dynamic.enabled) {
+                hasAnyDynamicBand_ = true;
+                auto& ds = dynamicStates_[i];
+                ds.detectorFilter.configure(
+                    BiquadType::BandPass, effSr, b.frequencyHz, std::max(0.5, b.q), 0.0, true, FilterTopology::ZdfSvf);
+                const double atkSec = std::clamp(b.dynamic.attackMs, 0.5, 500.0) * 0.001;
+                const double relSec = std::clamp(b.dynamic.releaseMs, 5.0, 2000.0) * 0.001;
+                ds.attackCoeff = 1.0 - std::exp(-1.0 / std::max(1.0, effSr * atkSec));
+                ds.releaseCoeff = 1.0 - std::exp(-1.0 / std::max(1.0, effSr * relSec));
+                if (hardReset) {
+                    ds.detectorFilter.reset();
+                    ds.envelope = 0.0;
+                    ds.currentDynGainDb = 0.0;
+                }
+            }
         } else {
-            peqLeftFilters_[i].configure(BiquadType::Bypass, effSr, 1000.0, 1.0, 0.0, hardReset);
-            peqRightFilters_[i].configure(BiquadType::Bypass, effSr, 1000.0, 1.0, 0.0, hardReset);
+            peqLeftFilters_[i].configure(BiquadType::Bypass, effSr, 1000.0, 1.0, 0.0, hardReset, topo);
+            peqRightFilters_[i].configure(BiquadType::Bypass, effSr, 1000.0, 1.0, 0.0, hardReset, topo);
         }
         if (hardReset) {
             peqLeftFilters_[i].reset();
@@ -409,6 +539,8 @@ void Equalizer::processInterleavedStereo(float* interleavedSamples, size_t frame
     if (!interleavedSamples || frameCount == 0) {
         return;
     }
+
+    ScopedNoDenormals noDenormals;
 
     const uint64_t enabledState = enabledState_.load(std::memory_order_acquire);
     const uint64_t enabledGeneration = enabledState >> 1;
@@ -429,15 +561,117 @@ void Equalizer::processInterleavedStereo(float* interleavedSamples, size_t frame
 
     syncFiltersIfDirty();
 
-    auto processStereoSample = [&](float& l, float& r) noexcept {
+    // Linear-Phase FIR mastering EQ path
+    if (appliedPhaseMode_ == EqPhaseMode::LinearPhaseFir) {
+        if (appliedRouting_ == EqChannelRouting::Stereo) {
+            linearPhaseConvolver_.processInterleavedStereo(interleavedSamples, frameCount);
+        } else {
+            constexpr double kInvSqrt2 = std::numbers::sqrt2 * 0.5;
+            for (size_t f = 0; f < frameCount; ++f) {
+                float l = std::isfinite(interleavedSamples[f * 2]) ? interleavedSamples[f * 2] : 0.0f;
+                float r = std::isfinite(interleavedSamples[f * 2 + 1]) ? interleavedSamples[f * 2 + 1] : 0.0f;
+                if (appliedRouting_ == EqChannelRouting::MidOnly) {
+                    float m = static_cast<float>((l + r) * kInvSqrt2);
+                    const float s = static_cast<float>((l - r) * kInvSqrt2);
+                    linearPhaseConvolver_.processChannel(0, &m, 1);
+                    interleavedSamples[f * 2] = static_cast<float>((m + s) * kInvSqrt2);
+                    interleavedSamples[f * 2 + 1] = static_cast<float>((m - s) * kInvSqrt2);
+                } else if (appliedRouting_ == EqChannelRouting::SideOnly) {
+                    const float m = static_cast<float>((l + r) * kInvSqrt2);
+                    float s = static_cast<float>((l - r) * kInvSqrt2);
+                    linearPhaseConvolver_.processChannel(1, &s, 1);
+                    interleavedSamples[f * 2] = static_cast<float>((m + s) * kInvSqrt2);
+                    interleavedSamples[f * 2 + 1] = static_cast<float>((m - s) * kInvSqrt2);
+                } else if (appliedRouting_ == EqChannelRouting::LeftOnly) {
+                    linearPhaseConvolver_.processChannel(0, &l, 1);
+                    interleavedSamples[f * 2] = l;
+                    interleavedSamples[f * 2 + 1] = r;
+                } else if (appliedRouting_ == EqChannelRouting::RightOnly) {
+                    linearPhaseConvolver_.processChannel(1, &r, 1);
+                    interleavedSamples[f * 2] = l;
+                    interleavedSamples[f * 2 + 1] = r;
+                }
+            }
+        }
+        limiter_.processInterleavedStereo(interleavedSamples, frameCount);
+        return;
+    }
+
+    const double effSr = appliedOversampling_ ? (appliedSampleRate_ * 2.0) : appliedSampleRate_;
+    constexpr double kInvSqrt2 = std::numbers::sqrt2 * 0.5;
+
+    // Full 64-bit internal bus cascade (no float truncation between filter stages!)
+    auto processStereoDouble = [&](double& l, double& r) noexcept {
+        const EqChannelRouting globalRoute = appliedRouting_;
+        if (globalRoute == EqChannelRouting::MidOnly || globalRoute == EqChannelRouting::SideOnly) {
+            double mid = (l + r) * kInvSqrt2;
+            double side = (l - r) * kInvSqrt2;
+            double& target = (globalRoute == EqChannelRouting::MidOnly) ? mid : side;
+            auto& bank = (globalRoute == EqChannelRouting::MidOnly) ? leftFilters_ : rightFilters_;
+            for (size_t b = 0; b < kEqBandCount; ++b) {
+                target = bank[b].processSampleDouble(target);
+            }
+            if (appliedPeqEnabled_) {
+                auto& pBank = (globalRoute == EqChannelRouting::MidOnly) ? peqLeftFilters_ : peqRightFilters_;
+                for (size_t b = 0; b < appliedPeqCount_; ++b) {
+                    target = pBank[b].processSampleDouble(target);
+                }
+            }
+            l = (mid + side) * kInvSqrt2;
+            r = (mid - side) * kInvSqrt2;
+            return;
+        }
+
+        const bool doL = (globalRoute == EqChannelRouting::Stereo || globalRoute == EqChannelRouting::LeftOnly);
+        const bool doR = (globalRoute == EqChannelRouting::Stereo || globalRoute == EqChannelRouting::RightOnly);
         for (size_t b = 0; b < kEqBandCount; ++b) {
-            l = leftFilters_[b].processSample(l);
-            r = rightFilters_[b].processSample(r);
+            if (doL) l = leftFilters_[b].processSampleDouble(l);
+            if (doR) r = rightFilters_[b].processSampleDouble(r);
         }
         if (appliedPeqEnabled_) {
             for (size_t b = 0; b < appliedPeqCount_; ++b) {
-                l = peqLeftFilters_[b].processSample(l);
-                r = peqRightFilters_[b].processSample(r);
+                const auto& band = appliedPeqBands_[b];
+                if (hasAnyDynamicBand_ && band.enabled && band.dynamic.enabled) {
+                    auto& ds = dynamicStates_[b];
+                    const double detIn = 0.5 * (l + r);
+                    const double detFiltered = std::abs(ds.detectorFilter.processSampleDouble(detIn));
+                    const double coeff = (detFiltered > ds.envelope) ? ds.attackCoeff : ds.releaseCoeff;
+                    ds.envelope += (detFiltered - ds.envelope) * coeff;
+                    if ((++ds.updateCounter & 7u) == 0u) {
+                        const double envDb = math::linearToDb(ds.envelope, -120.0);
+                        const double overDb = std::max(0.0, envDb - band.dynamic.thresholdDb);
+                        const double ratio = std::max(1.0, band.dynamic.ratio);
+                        const double reduction = std::min(
+                            std::abs(band.dynamic.maxRangeDb),
+                            overDb * (1.0 - 1.0 / ratio));
+                        const double dynGain = (band.dynamic.maxRangeDb >= 0.0)
+                            ? (band.gainDb - reduction)
+                            : (band.gainDb + reduction);
+                        if (std::abs(dynGain - ds.currentDynGainDb) > 0.02) {
+                            ds.currentDynGainDb = dynGain;
+                            peqLeftFilters_[b].configure(
+                                band.type, effSr, band.frequencyHz, band.q, dynGain, false, FilterTopology::ZdfSvf);
+                            peqRightFilters_[b].configure(
+                                band.type, effSr, band.frequencyHz, band.q, dynGain, false, FilterTopology::ZdfSvf);
+                        }
+                    }
+                }
+                if (band.routing == EqChannelRouting::MidOnly) {
+                    double mid = (l + r) * kInvSqrt2;
+                    const double side = (l - r) * kInvSqrt2;
+                    mid = peqLeftFilters_[b].processSampleDouble(mid);
+                    l = (mid + side) * kInvSqrt2;
+                    r = (mid - side) * kInvSqrt2;
+                } else if (band.routing == EqChannelRouting::SideOnly) {
+                    const double mid = (l + r) * kInvSqrt2;
+                    double side = (l - r) * kInvSqrt2;
+                    side = peqRightFilters_[b].processSampleDouble(side);
+                    l = (mid + side) * kInvSqrt2;
+                    r = (mid - side) * kInvSqrt2;
+                } else {
+                    if (doL) l = peqLeftFilters_[b].processSampleDouble(l);
+                    if (doR) r = peqRightFilters_[b].processSampleDouble(r);
+                }
             }
         }
     };
@@ -445,39 +679,39 @@ void Equalizer::processInterleavedStereo(float* interleavedSamples, size_t frame
     if (appliedOversampling_) {
         for (size_t f = 0; f < frameCount; ++f) {
             smoothedLinearGain_ += (targetLinearGain_ - smoothedLinearGain_) * gainSmoothAlpha_;
-            const float gain = static_cast<float>(smoothedLinearGain_);
+            const double gain = smoothedLinearGain_;
 
-            float inL = interleavedSamples[f * 2] * gain;
-            float inR = interleavedSamples[f * 2 + 1] * gain;
-            if (!std::isfinite(inL)) inL = 0.0f;
-            if (!std::isfinite(inR)) inR = 0.0f;
+            double inL = static_cast<double>(interleavedSamples[f * 2]) * gain;
+            double inR = static_cast<double>(interleavedSamples[f * 2 + 1]) * gain;
+            if (!std::isfinite(inL)) inL = 0.0;
+            if (!std::isfinite(inR)) inR = 0.0;
 
-            float upL0 = 0.0f, upR0 = 0.0f, upL1 = 0.0f, upR1 = 0.0f;
-            oversampler_.upsampleFrame(inL, inR, upL0, upR0, upL1, upR1);
+            double upL0 = 0.0, upR0 = 0.0, upL1 = 0.0, upR1 = 0.0;
+            oversampler_.upsampleFrameDouble(inL, inR, upL0, upR0, upL1, upR1);
 
-            processStereoSample(upL0, upR0);
-            processStereoSample(upL1, upR1);
+            processStereoDouble(upL0, upR0);
+            processStereoDouble(upL1, upR1);
 
-            float outL = 0.0f, outR = 0.0f;
-            oversampler_.downsampleFrame(upL0, upR0, upL1, upR1, outL, outR);
+            double outL = 0.0, outR = 0.0;
+            oversampler_.downsampleFrameDouble(upL0, upR0, upL1, upR1, outL, outR);
 
-            interleavedSamples[f * 2] = outL;
-            interleavedSamples[f * 2 + 1] = outR;
+            interleavedSamples[f * 2] = static_cast<float>(outL);
+            interleavedSamples[f * 2 + 1] = static_cast<float>(outR);
         }
     } else {
         for (size_t f = 0; f < frameCount; ++f) {
             smoothedLinearGain_ += (targetLinearGain_ - smoothedLinearGain_) * gainSmoothAlpha_;
-            const float gain = static_cast<float>(smoothedLinearGain_);
+            const double gain = smoothedLinearGain_;
 
-            float left = interleavedSamples[f * 2] * gain;
-            float right = interleavedSamples[f * 2 + 1] * gain;
-            if (!std::isfinite(left)) left = 0.0f;
-            if (!std::isfinite(right)) right = 0.0f;
+            double left = static_cast<double>(interleavedSamples[f * 2]) * gain;
+            double right = static_cast<double>(interleavedSamples[f * 2 + 1]) * gain;
+            if (!std::isfinite(left)) left = 0.0;
+            if (!std::isfinite(right)) right = 0.0;
 
-            processStereoSample(left, right);
+            processStereoDouble(left, right);
 
-            interleavedSamples[f * 2] = left;
-            interleavedSamples[f * 2 + 1] = right;
+            interleavedSamples[f * 2] = static_cast<float>(left);
+            interleavedSamples[f * 2 + 1] = static_cast<float>(right);
         }
     }
 
@@ -489,8 +723,12 @@ double Equalizer::compositeMagnitudeDbAt(double frequencyHz) const noexcept {
         return 0.0;
     }
     const double baseSr = sampleRateHz_.load(std::memory_order_acquire);
-    const bool use2x = oversampling2x_.load(std::memory_order_acquire) && baseSr < 88200.0;
+    const EqPhaseMode mode = phaseMode_.load(std::memory_order_acquire);
+    const bool use2x = (oversampling2x_.load(std::memory_order_acquire) || mode == EqPhaseMode::NaturalPhase2x)
+                       && baseSr < 88200.0 && mode != EqPhaseMode::LinearPhaseFir;
     const double effSr = use2x ? baseSr * 2.0 : baseSr;
+    const FilterTopology topo = (mode == EqPhaseMode::ZeroLatencyMatched || mode == EqPhaseMode::LinearPhaseFir)
+        ? FilterTopology::MatchedAnalog : FilterTopology::ZdfSvf;
 
     const bool peqOn = peqEnabled_.load(std::memory_order_acquire);
     const PeqSnapshot peqSnap = snapshotForControl();
@@ -506,7 +744,8 @@ double Equalizer::compositeMagnitudeDbAt(double frequencyHz) const noexcept {
     for (size_t i = 0; i < kEqBandCount; ++i) {
         const double gain = static_cast<double>(targetGains_[i].load(std::memory_order_acquire));
         BiquadFilter temp;
-        temp.configure(kEqBandSpecs[i].filterType, effSr, kEqBandSpecs[i].frequencyHz, kEqBandSpecs[i].q, gain, true);
+        temp.configure(
+            kEqBandSpecs[i].filterType, effSr, kEqBandSpecs[i].frequencyHz, kEqBandSpecs[i].q, gain, true, topo);
         totalDb += temp.magnitudeDbAt(frequencyHz, effSr);
     }
     if (peqOn) {
@@ -514,7 +753,7 @@ double Equalizer::compositeMagnitudeDbAt(double frequencyHz) const noexcept {
             const auto& b = peqSnap.bands[i];
             if (!b.enabled) continue;
             BiquadFilter temp;
-            temp.configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, true);
+            temp.configure(b.type, effSr, b.frequencyHz, b.q, b.gainDb, true, topo);
             totalDb += temp.magnitudeDbAt(frequencyHz, effSr);
         }
     }
@@ -554,7 +793,6 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
         parsed.name = "AutoEq Profile";
     }
 
-    // Strip UTF-8 BOM if present
     if (text.size() >= 3 &&
         static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB &&
@@ -569,7 +807,6 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
         std::string trimmed = trimAscii(line);
         if (trimmed.empty()) continue;
 
-        // Optional "# Name: ..." comment header
         if (trimmed[0] == '#') {
             std::string body = trimAscii(std::string_view(trimmed).substr(1));
             if (body.rfind("Name:", 0) == 0 || body.rfind("Profile:", 0) == 0) {
@@ -580,7 +817,6 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
             continue;
         }
 
-        // Tokenize whitespace-separated fields
         std::istringstream lss(trimmed);
         std::vector<std::string> tokens;
         std::string tok;
@@ -599,9 +835,7 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
         }
 
         if (head == "FILTER" && tokens.size() >= 6 && parsed.bands.size() < kMaxParametricBands) {
-            // Format: Filter <N>: ON <TYPE> Fc <Hz> Hz [Gain <dB> dB] [Q <val>]
             size_t idx = 1;
-            // Skip filter index token ("1:" or "1")
             if (idx < tokens.size() && (std::isdigit(static_cast<unsigned char>(tokens[idx][0])) || tokens[idx].back() == ':')) {
                 ++idx;
             }
@@ -628,10 +862,10 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
                 band.q = 1.41;
             } else if (typeTok == "LSC" || typeTok == "LS" || typeTok == "LSQ") {
                 band.type = BiquadType::LowShelf;
-                band.q = 0.7071;
+                band.q = 1.0; // Maps to Butterworth 1/sqrt(2) smoothly
             } else if (typeTok == "HSC" || typeTok == "HS" || typeTok == "HSQ") {
                 band.type = BiquadType::HighShelf;
-                band.q = 0.7071;
+                band.q = 1.0;
             } else if (typeTok == "LP" || typeTok == "LPQ") {
                 band.type = BiquadType::LowPass;
             } else if (typeTok == "HP" || typeTok == "HPQ") {
@@ -641,6 +875,11 @@ bool Equalizer::parseAutoEqText(std::string_view text, std::string_view fallback
                 band.q = 4.0;
             } else if (typeTok == "BP") {
                 band.type = BiquadType::BandPass;
+            } else if (typeTok == "AP") {
+                band.type = BiquadType::AllPass;
+            } else if (typeTok == "TILT") {
+                band.type = BiquadType::TiltShelf;
+                band.q = 1.0;
             } else {
                 continue;
             }

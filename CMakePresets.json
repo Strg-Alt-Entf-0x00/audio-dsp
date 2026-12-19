@@ -1,0 +1,105 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "linux-x64-release",
+      "displayName": "Linux x64 Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "linux-arm64-release",
+      "displayName": "Linux ARM64 Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "linux-asan-ubsan",
+      "displayName": "Linux ASAN + UBSAN",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "AUDIO_DSP_ENABLE_SANITIZERS": "ON",
+        "AUDIO_DSP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "displayName": "Linux ThreadSanitizer",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "AUDIO_DSP_ENABLE_THREAD_SANITIZER": "ON",
+        "AUDIO_DSP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-release",
+      "displayName": "Windows x64 Release (MSVC)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-release",
+      "cacheVariables": {
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "windows-x86-release",
+      "displayName": "Windows x86 (Win32) Release (MSVC)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build/windows-x86-release",
+      "cacheVariables": {
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64-release",
+      "displayName": "Windows ARM64 Release (MSVC Cross)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "ARM64",
+      "binaryDir": "${sourceDir}/build/windows-arm64-release",
+      "cacheVariables": {
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "macos-universal-release",
+      "displayName": "macOS Universal (x86_64 + arm64) Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/macos-universal-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64;arm64",
+        "AUDIO_DSP_BUILD_TESTS": "ON",
+        "AUDIO_DSP_BUILD_EXAMPLES": "ON",
+        "AUDIO_DSP_BUILD_BENCHMARKS": "ON"
+      }
+    }
+  ]
+}
