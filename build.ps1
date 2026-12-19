@@ -88,8 +88,21 @@ function Repair-StaleCMakeBuildDirectory {
     $buildEntry = $cacheLines | Where-Object { $_ -match '^CMAKE_CACHEFILE_DIR:INTERNAL=' } | Select-Object -First 1
     $cachedSource = if ($sourceEntry) { $sourceEntry -replace '^CMAKE_HOME_DIRECTORY:INTERNAL=', '' } else { '' }
     $cachedBuild = if ($buildEntry) { $buildEntry -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=', '' } else { '' }
-    $sourceMismatch = $cachedSource -and ((Get-NormalizedCMakePath $cachedSource) -ne $sourceDirectoryPath)
-    $buildMismatch = $cachedBuild -and ((Get-NormalizedCMakePath $cachedBuild) -cne $buildDirectoryPath)
+    $pathComparison = if ($env:OS -eq 'Windows_NT') {
+        [StringComparison]::OrdinalIgnoreCase
+    } else {
+        [StringComparison]::Ordinal
+    }
+    $sourceMismatch = $cachedSource -and -not [string]::Equals(
+        (Get-NormalizedCMakePath $cachedSource),
+        $sourceDirectoryPath,
+        $pathComparison
+    )
+    $buildMismatch = $cachedBuild -and -not [string]::Equals(
+        (Get-NormalizedCMakePath $cachedBuild),
+        $buildDirectoryPath,
+        $pathComparison
+    )
 
     if ($sourceMismatch -or $buildMismatch) {
         Write-BuildLog -Message "Stale CMake cache detected (source='$cachedSource', build='$cachedBuild'); recreating generated build directory '$buildDirectoryPath'." -Level 'WARN ' -Stage $Stage
@@ -194,6 +207,7 @@ try {
 
     if ($PackageTest) {
         $installDirectory = Join-Path (Join-Path $projectRoot '.dist') $Configuration
+        $cpackConfigPath = Join-Path $buildDirectory 'CPackConfig.cmake'
         $consumerSourceDirectory = Join-Path $projectRoot 'tests\package-consumer'
         $consumerBuildDirectory = Join-Path (
             Join-Path (Join-Path $projectRoot '.builds') 'package-consumer'
@@ -204,6 +218,25 @@ try {
             '--config', $cmakeConfiguration,
             '--prefix', $installDirectory
         )
+
+        Invoke-LoggedCommand -FilePath 'cpack' -Arguments @(
+            '-C', $cmakeConfiguration,
+            '--config', $cpackConfigPath,
+            '-B', $installDirectory
+        ) -Stage 'package'
+
+        $cpackConfig = Get-Content -LiteralPath $cpackConfigPath -Raw -ErrorAction Stop
+        $packageNameMatch = [regex]::Match(
+            $cpackConfig,
+            'set\(CPACK_PACKAGE_FILE_NAME "([^"]+)"\)'
+        )
+        if (-not $packageNameMatch.Success) {
+            throw "Could not determine package filename from $cpackConfigPath"
+        }
+        $packagePath = Join-Path $installDirectory ($packageNameMatch.Groups[1].Value + '.zip')
+        if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) {
+            throw "Expected ZIP package was not created: $packagePath"
+        }
 
         $consumerConfigureArguments = @()
         if ($Generator) {

@@ -6,6 +6,8 @@
 
 - Organize automated C++ tests under `tests/unit/` and validate the installed
   package with an independent consumer.
+- Add cross-platform CI coverage for the canonical build, tests, installation,
+  consumer check, and ZIP package.
 
 ### Fixed
 

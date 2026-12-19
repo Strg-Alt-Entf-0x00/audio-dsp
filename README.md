@@ -1,5 +1,10 @@
 # audio-dsp
 
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](CMakeLists.txt)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-lightgrey.svg)](LICENSE)
+[![CI](https://github.com/Strg-Alt-Entf-0x00/audio-dsp/actions/workflows/ci.yml/badge.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-dsp/actions/workflows/ci.yml)
+[![C++ Standard](https://img.shields.io/badge/C%2B%2B-20-00599C.svg?logo=c%2B%2B)](CMakeLists.txt)
+
 Portable C++20 audio signal-processing and analysis components for
 floating-point PCM data.
 
@@ -67,7 +72,7 @@ available on `PATH` for these profiles.
 ## Install and verify the CMake package
 
 Build and test the Release library, install its CMake package locally, and run
-an independent consumer smoke test:
+an independent consumer smoke test. The script also creates a ZIP package:
 
 ```powershell
 .\build.ps1 -PackageTest
