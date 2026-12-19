@@ -4,8 +4,8 @@
 
 ### Changed
 
-- Standardize the PowerShell build workflow and CMake package-consumer
-  validation.
+- Organize automated C++ tests under `tests/unit/` and validate the installed
+  package with an independent consumer.
 
 ### Fixed
 

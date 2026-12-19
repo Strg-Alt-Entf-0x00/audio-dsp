@@ -194,7 +194,7 @@ try {
 
     if ($PackageTest) {
         $installDirectory = Join-Path (Join-Path $projectRoot '.dist') $Configuration
-        $consumerSourceDirectory = Join-Path $projectRoot 'tests\package_consumer'
+        $consumerSourceDirectory = Join-Path $projectRoot 'tests\package-consumer'
         $consumerBuildDirectory = Join-Path (
             Join-Path (Join-Path $projectRoot '.builds') 'package-consumer'
         ) $Configuration
