@@ -53,11 +53,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure Win32
-        run: cmake -S . -B build-x86 -A Win32 -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
+        run: cmake -S . -B .builds/ci-win32 -A Win32 -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
       - name: Build Win32
-        run: cmake --build build-x86 --config Release --parallel
+        run: cmake --build .builds/ci-win32 --config Release --parallel
       - name: Test Win32
-        run: ctest --test-dir build-x86 -C Release --output-on-failure
+        run: ctest --test-dir .builds/ci-win32 -C Release --output-on-failure
 
   windows-arm64:
     name: Windows ARM64 (Cross-Compile)
@@ -65,9 +65,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure ARM64
-        run: cmake -S . -B build-arm64 -A ARM64 -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
+        run: cmake -S . -B .builds/ci-arm64 -A ARM64 -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
       - name: Build ARM64
-        run: cmake --build build-arm64 --config Release --parallel
+        run: cmake --build .builds/ci-arm64 --config Release --parallel
 
   linux-x64-package:
     name: Linux x64 GCC (Build, Test & Package)
@@ -77,6 +77,15 @@ jobs:
       - name: Build, test, install, and package
         shell: pwsh
         run: ./build.ps1 -PackageTest
+
+  linux-arm64-package:
+    name: Linux ARM64 GCC (Build, Test & Package)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test, install, and package
+        shell: pwsh
+        run: ./build.ps1 -PackageTest -Generator Ninja
 
   linux-x64-sanitizers:
     name: Linux x64 Sanitizers (${{ matrix.mode }})
@@ -99,11 +108,11 @@ jobs:
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
-        run: cmake -S . -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo ${{ matrix.flags }} -DAUDIO_DSP_BUILD_TESTS=ON
+        run: cmake -S . -B .builds/ci-sanitizer -DCMAKE_BUILD_TYPE=RelWithDebInfo ${{ matrix.flags }} -DAUDIO_DSP_BUILD_TESTS=ON
       - name: Build
-        run: cmake --build build-san --parallel
+        run: cmake --build .builds/ci-sanitizer --parallel
       - name: Test
-        run: ctest --test-dir build-san --output-on-failure
+        run: ctest --test-dir .builds/ci-sanitizer --output-on-failure
 
   macos-universal:
     name: macOS Apple Silicon + Universal (x86_64;arm64)
@@ -111,8 +120,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure Universal
-        run: cmake -S . -B build-mac -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
+        run: cmake -S . -B .builds/ci-macos -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" -DAUDIO_DSP_BUILD_TESTS=ON -DAUDIO_DSP_BUILD_BENCHMARKS=ON
       - name: Build Universal
-        run: cmake --build build-mac --parallel
+        run: cmake --build .builds/ci-macos --parallel
       - name: Test Native ARM64 NEON
-        run: ctest --test-dir build-mac --output-on-failure
+        run: ctest --test-dir .builds/ci-macos --output-on-failure
