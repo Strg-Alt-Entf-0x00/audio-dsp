@@ -5,9 +5,9 @@
 [![CI](https://github.com/Strg-Alt-Entf-0x00/audio-dsp/actions/workflows/ci.yml/badge.svg)](https://github.com/Strg-Alt-Entf-0x00/audio-dsp/actions/workflows/ci.yml)
 [![C++ Standard](https://img.shields.io/badge/C%2B%2B-20-00599C.svg?logo=c%2B%2B)](CMakeLists.txt)
 
-High-precision, zero-dependency, clean-room C++20 audio signal-processing and
-analysis library with runtime SIMD dispatch (`Scalar`, `SSE2`, `AVX2+FMA`,
-`ARM64 NEON`) and a stable C11 ABI (`<audio_dsp/c_api.h>`).
+High-precision, cross-platform C++20 audio signal-processing and analysis
+library with runtime SIMD dispatch (`Scalar`, `SSE2`, `AVX2+FMA`, `ARM64 NEON`)
+and a C11 interface (`<audio_dsp/c_api.h>`).
 
 Targets: **Windows (x86, x64, ARM64)**, **Linux (x64, ARM64)**, and **macOS (x64 + Apple Silicon ARM64 Universal)**.
 
@@ -15,6 +15,15 @@ Targets: **Windows (x86, x64, ARM64)**, **Linux (x64, ARM64)**, and **macOS (x64
 
 `audio-dsp` is strictly a pure mathematical PCM DSP engine. File I/O, codecs,
 OS audio drivers, GUIs, and plugin wrappers intentionally stay outside this library.
+
+## Requirements
+
+- CMake 3.21 or newer
+- C++20 and C11 compilers (MSVC 2022+, GCC 11+, or Clang 14+ recommended)
+- CMake's `Threads` package; no third-party runtime libraries
+
+The project is at version 0.2.0; API and ABI compatibility are not guaranteed
+across minor releases.
 
 ## Included Modules
 
@@ -44,36 +53,37 @@ OS audio drivers, GUIs, and plugin wrappers intentionally stay outside this libr
 - **Time-Stretching & Pitch-Shifting (`time_stretcher.h`, `pitch_shifter.h`)**:
   - `TimeStretcher`: SIMD-accelerated WSOLA (`TimeStretchMode::Wsola`) and Studio Polyphonic `TimeStretchMode::PhaseVocoderHpss` (Harmonic-Percussive median separation + Laroche-Dolson identity phase-locking + stereo coherence).
   - `PitchShifter`: ±24 semitone duration-preserving pitch shifting with optional real-cepstrum formant preservation.
-- **Stable C11 ABI (`c_api.h`)**:
+- **C11 interface (`c_api.h`)**:
   - Opaque-handle C interface for FFI (`Rust`, `C#`, `Swift`, `Python`, `Go`) and shared library builds (`-DAUDIO_DSP_BUILD_SHARED=ON`).
 
 ## Build, Test & Benchmarks
 
-Use CMake Presets (`CMakePresets.json`) or `build.ps1`:
+Use `build.ps1` for the canonical build and test workflow. On Linux and macOS,
+run it with PowerShell 7 (`pwsh`) and Ninja available:
 
-```bash
-# Linux x64 Release + Tests + Benchmarks
-cmake --preset linux-x64-release
-cmake --build --preset linux-x64-release --parallel
-ctest --test-dir build/linux-x64-release --output-on-failure
+```powershell
+# Windows x64 Release + tests
+.\build.ps1
 
-# Sanitizers (GCC/Clang)
-cmake --preset linux-asan-ubsan
-cmake --build --preset linux-asan-ubsan --parallel
-ctest --test-dir build/linux-asan-ubsan --output-on-failure
+# Linux or macOS Release + tests
+pwsh ./build.ps1 -Generator Ninja
 
-# macOS Universal (Apple Silicon ARM64 NEON + x86_64)
-cmake --preset macos-universal-release
-cmake --build --preset macos-universal-release --parallel
+# AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang)
+pwsh ./build.ps1 -Configuration ASAN -Generator Ninja
+
+# ThreadSanitizer (GCC/Clang)
+pwsh ./build.ps1 -Configuration TSAN -Generator Ninja
 ```
 
-On Windows (PowerShell):
+Install, package, and verify an independent installed-package consumer:
 
 ```powershell
 .\build.ps1 -PackageTest
-cmake --preset windows-x86-release
-cmake --preset windows-arm64-release
 ```
+
+The CI workflow additionally builds native Linux ARM64, Win32, Windows ARM64,
+and universal macOS targets. Windows ARM64 is cross-compiled; its tests run
+only on a compatible ARM64 host.
 
 ## CMake Integration
 
@@ -86,5 +96,6 @@ target_link_libraries(your_app PRIVATE AudioDSP::audio-dsp)
 
 PolyForm Noncommercial License 1.0.0. Commercial use requires separate
 permission from the copyright holder. See [LICENSE](LICENSE) and
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). All algorithms are 100%
-clean-room original implementations with zero third-party runtime dependencies.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The library has no third-party
+runtime dependencies; it uses the platform thread library through CMake's
+`Threads` package.

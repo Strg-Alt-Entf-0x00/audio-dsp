@@ -9,8 +9,7 @@
 namespace audio_dsp {
 
 /**
- * Clean-room, zero-dependency power-of-two Complex & Real-to-Complex (R2C / C2R)
- * Fast Fourier Transform engine.
+ * Power-of-two Complex & Real-to-Complex (R2C / C2R) Fast Fourier Transform engine.
  *
  * Highlights:
  * - Precomputed double-precision twiddle tables (zero iterative phase drift).
