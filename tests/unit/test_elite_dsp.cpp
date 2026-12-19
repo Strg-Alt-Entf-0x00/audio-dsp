@@ -6,8 +6,10 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 using namespace audio_dsp;
@@ -76,6 +78,21 @@ double findDominantFreqHz(const std::vector<float>& signal, double sampleRate) {
 void testSimdParityAndCore() {
     ScopedNoDenormals noDenormals;
 
+#if defined(AUDIO_DSP_ARCH_ARM64) && defined(_MSC_VER)
+    unsigned int previousControl = 0;
+    unsigned int currentControl = 0;
+    _controlfp_s(&previousControl, 0, 0);
+    _controlfp_s(&currentControl, _DN_SAVE, _MCW_DN);
+    {
+        ScopedNoDenormals armNoDenormals;
+        _controlfp_s(&currentControl, 0, 0);
+        CHECK((currentControl & _MCW_DN) == _DN_FLUSH);
+    }
+    _controlfp_s(&currentControl, 0, 0);
+    CHECK((currentControl & _MCW_DN) == _DN_SAVE);
+    _controlfp_s(&currentControl, previousControl, _MCW_DN);
+#endif
+
     TripleBuffer<int> tb(10);
     CHECK(tb.consume() == 10);
     tb.publish(42);
@@ -86,6 +103,15 @@ void testSimdParityAndCore() {
     AlignedBuffer<float, 32> aligned(257);
     CHECK(aligned.size() == 257);
     CHECK(reinterpret_cast<std::uintptr_t>(aligned.data()) % 32 == 0);
+
+    bool oversizedBufferRejected = false;
+    try {
+        AlignedBuffer<float> oversized;
+        oversized.resize(std::numeric_limits<std::size_t>::max());
+    } catch (const std::length_error&) {
+        oversizedBufferRejected = true;
+    }
+    CHECK(oversizedBufferRejected);
 
     const std::array<std::size_t, 6> lengths{0, 1, 7, 15, 63, 1021};
     const auto activeLevel = simd::activeSimdLevel();
@@ -105,7 +131,7 @@ void testSimdParityAndCore() {
         simd::setForcedSimdLevel(simd::SimdLevel::Scalar);
         const float dotRef = simd::dotProduct(a.data(), b.data(), n);
         const double dotDRef = simd::dotProduct(ad.data(), bd.data(), n);
-        const float sumSqRef = simd::sumSquares(a.data(), n);
+        const double sumSqRef = simd::sumSquares(a.data(), n);
         const float maxRef = simd::findMaxAbs(a.data(), n);
         std::vector<float> accRef = a;
         simd::addScaled(accRef.data(), b.data(), 0.37f, n);
@@ -128,7 +154,7 @@ void testSimdParityAndCore() {
         simd::resetForcedSimdLevel();
         const float dotSimd = simd::dotProduct(a.data(), b.data(), n);
         const double dotDSimd = simd::dotProduct(ad.data(), bd.data(), n);
-        const float sumSqSimd = simd::sumSquares(a.data(), n);
+        const double sumSqSimd = simd::sumSquares(a.data(), n);
         const float maxSimd = simd::findMaxAbs(a.data(), n);
         std::vector<float> accSimd = a;
         simd::addScaled(accSimd.data(), b.data(), 0.37f, n);

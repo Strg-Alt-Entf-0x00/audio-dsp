@@ -14,6 +14,7 @@
 #include <new>
 #include <numbers>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 
 #if defined(AUDIO_DSP_ARCH_X86_FAMILY)
@@ -47,7 +48,9 @@ public:
         _mm_setcsr(savedState_ | kMask);
 #elif defined(AUDIO_DSP_ARCH_ARM64)
     #if defined(_MSC_VER)
-        _controlfp_s(&savedState_, _DN_FLUSH, _MCW_DN);
+        unsigned int currentState = 0;
+        _controlfp_s(&savedState_, 0, 0);
+        _controlfp_s(&currentState, _DN_FLUSH, _MCW_DN);
     #elif defined(__GNUC__) || defined(__clang__)
         uint64_t fpcr = 0;
         asm volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -138,7 +141,14 @@ public:
     void reserve(size_t newCapacity) {
         if (newCapacity <= capacity_) return;
         // Pad byte count to alignment multiple for safe SIMD tail loads/stores
+        constexpr size_t maxBytes = std::numeric_limits<size_t>::max();
+        if (newCapacity > maxBytes / sizeof(T)) {
+            throw std::length_error("AlignedBuffer capacity overflows size_t");
+        }
         const size_t rawBytes = newCapacity * sizeof(T);
+        if (rawBytes > maxBytes - (Alignment - 1)) {
+            throw std::length_error("AlignedBuffer capacity overflows size_t");
+        }
         const size_t paddedBytes = ((rawBytes + Alignment - 1) / Alignment) * Alignment;
         T* newPtr = static_cast<T*>(::operator new(paddedBytes, std::align_val_t{Alignment}));
         std::memset(newPtr, 0, paddedBytes);
